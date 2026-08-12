@@ -194,8 +194,35 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload) VALUES(?, ?, ?, ?, ?, ?)`,
-		userID, originDeviceID, msgType, seq, time.Now().UnixMilli(), payload)
+	// hash 列：内容消息存内容哈希，delete/pin 存 payload 中的内容哈希（供 cleanup 标记匹配），其余为 NULL
+	var hash any
+	switch msgType {
+	case "clip_text":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.Text != "" {
+			hash = sha256Hex("text\x00" + p.Text)
+		}
+	case "clip_image", "clip_file":
+		var p struct {
+			MediaID int64 `json:"mediaId"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.MediaID > 0 {
+			if h, ok := s.MediaHash(userID, p.MediaID); ok {
+				hash = h
+			}
+		}
+	case "delete", "pin":
+		var p struct {
+			Hash string `json:"hash"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.Hash != "" {
+			hash = p.Hash
+		}
+	}
+	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload, hash) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		userID, originDeviceID, msgType, seq, time.Now().UnixMilli(), payload, hash)
 	if err != nil {
 		return 0, err
 	}
@@ -226,12 +253,21 @@ func (s *Store) MessagesSince(userID int64, since int64) ([]Message, error) {
 }
 
 func (s *Store) InsertMedia(userID int64, data []byte) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO media(user_id, data, created_at) VALUES(?, ?, ?)`,
-		userID, data, time.Now().UnixMilli())
+	res, err := s.db.Exec(`INSERT INTO media(user_id, data, hash, created_at) VALUES(?, ?, ?, ?)`,
+		userID, data, sha256Hex(string(data)), time.Now().UnixMilli())
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// MediaHash 返回指定 media 的内容哈希（clip_image/clip_file 入库时复用）。
+func (s *Store) MediaHash(userID, mediaID int64) (string, bool) {
+	var h sql.NullString
+	if err := s.db.QueryRow(`SELECT hash FROM media WHERE id = ? AND user_id = ?`, mediaID, userID).Scan(&h); err != nil || !h.Valid {
+		return "", false
+	}
+	return h.String, true
 }
 
 func (s *Store) GetMedia(userID, mediaID int64) ([]byte, error) {

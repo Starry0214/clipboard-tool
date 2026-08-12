@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -160,5 +161,52 @@ func TestMigrateAddsPinAndHashColumns(t *testing.T) {
 	// addColumn 幂等：再次调用不报错
 	if err := addColumn(s.db, "messages", "hash", "TEXT"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInsertMessageHash(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+
+	// clip_text：内容哈希
+	if _, err := s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"hello"}`)); err != nil {
+		t.Fatal(err)
+	}
+	exp := sha256Hex("text\x00hello")
+	var got string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='clip_text'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != exp {
+		t.Fatalf("clip_text hash = %q, want %q", got, exp)
+	}
+
+	// clip_image：从 media 表取 hash
+	mid, err := s.InsertMedia(uid, []byte("img-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d,"name":"a.png","size":9}`, mid))); err != nil {
+		t.Fatal(err)
+	}
+	var imgHash string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='clip_image'`).Scan(&imgHash); err != nil {
+		t.Fatal(err)
+	}
+	if imgHash != sha256Hex("img-bytes") {
+		t.Fatalf("clip_image hash = %q, want %q", imgHash, sha256Hex("img-bytes"))
+	}
+
+	// delete：payload.hash 存 messages.hash
+	if _, err := s.InsertMessage(uid, did, "delete", []byte(`{"hash":"abc123"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var delHash string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='delete'`).Scan(&delHash); err != nil {
+		t.Fatal(err)
+	}
+	if delHash != "abc123" {
+		t.Fatalf("delete hash = %q, want abc123", delHash)
 	}
 }
