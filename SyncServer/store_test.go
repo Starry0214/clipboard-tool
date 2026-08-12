@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -116,5 +117,48 @@ func TestCleanup(t *testing.T) {
 	}
 	if msgs, _ := s.MessagesSince(uid, 0); len(msgs) != 0 {
 		t.Fatalf("messages remain: %+v", msgs)
+	}
+}
+
+func TestMigrateAddsPinAndHashColumns(t *testing.T) {
+	s := openTestStore(t)
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pins'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatal("pins table missing after migrate")
+	}
+	for _, table := range []string{"messages", "media"} {
+		rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cols []string
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatal(err)
+			}
+			cols = append(cols, name)
+		}
+		rows.Close()
+		hasHash := false
+		for _, c := range cols {
+			if c == "hash" {
+				hasHash = true
+			}
+		}
+		if !hasHash {
+			t.Fatalf("%s missing hash column", table)
+		}
+	}
+	// addColumn 幂等：再次调用不报错
+	if err := addColumn(s.db, "messages", "hash", "TEXT"); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -83,6 +83,47 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_ts ON messages(user_id, ts);
 CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);`)
+	if err != nil {
+		return err
+	}
+	if err := addColumn(s.db, "messages", "hash", "TEXT"); err != nil {
+		return err
+	}
+	if err := addColumn(s.db, "media", "hash", "TEXT"); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+CREATE TABLE IF NOT EXISTS pins (
+	user_id INTEGER NOT NULL,
+	hash TEXT NOT NULL,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (user_id, hash)
+);`)
+	return err
+}
+
+// addColumn 检查列是否存在，不存在才 ALTER TABLE（迁移幂等）。
+func addColumn(db *sql.DB, table, col, decl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == col {
+			return nil
+		}
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl)
 	return err
 }
 
