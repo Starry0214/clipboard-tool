@@ -7,7 +7,6 @@ import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
-import java.util.UUID
 
 class LocalStore(context: Context) {
     private val imagesDir = File(context.filesDir, "images").apply { mkdirs() }
@@ -30,8 +29,19 @@ class LocalStore(context: Context) {
             """.trimIndent())
     }
 
-    fun saveImageFile(bytes: ByteArray): String =
-        File(imagesDir, "${UUID.randomUUID()}.png").also { it.writeBytes(bytes) }.absolutePath
+    /** 保存剪贴板图片：可读文件名（剪贴板_时间戳.png）而非 UUID——列表显示名称时避免哈希值；
+     * 同一秒多张图追加 (1)/(2) 后缀。同步/分享的图片有原始名时走 saveRemoteFile。 */
+    fun saveImageFile(bytes: ByteArray): String {
+        val stem = "剪贴板_${System.currentTimeMillis() / 1000}"
+        var f = File(imagesDir, "$stem.png")
+        var i = 1
+        while (f.exists()) {
+            f = File(imagesDir, "$stem ($i).png")
+            i++
+        }
+        f.writeBytes(bytes)
+        return f.absolutePath
+    }
 
     /** 保存远端/分享文件：优先原始文件名，仅重名时追加 (1)/(2) 后缀（不再默认带 UUID 前缀）。 */
     fun saveRemoteFile(name: String, bytes: ByteArray): String {
@@ -191,15 +201,73 @@ class LocalStore(context: Context) {
         return if (f.exists()) f.readBytes() else null
     }
 
-    /** 生成 ≤max 最长边的 PNG 缩略图。 */
+    /** 生成 ≤max 最长边的 PNG 缩略图；透明 PNG 先合成白色背景（列表/预览黑底显示为白）。 */
     fun makeThumb(bytes: ByteArray, max: Int = 200): ByteArray? {
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
         val scale = max.toFloat() / maxOf(bmp.width, bmp.height)
         val scaled = if (scale < 1f)
             Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
         else bmp
+        // 透明 PNG 缩略图合成白色背景：Compose 渲染透明位图时透明区域显示为黑底，观感错误
+        val output = if (scaled.hasAlpha())
+            compositeOnWhite(scaled)
+        else
+            scaled
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+        output.compress(Bitmap.CompressFormat.PNG, 100, out)
         return out.toByteArray()
+    }
+
+    /** 在白色背景上合成位图（透明区域变白，内容保留）。 */
+    private fun compositeOnWhite(src: Bitmap): Bitmap {
+        val result = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(result)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(src, 0f, 0f, null)
+        return result
+    }
+
+    /** 修复 alpha 全 0 的历史图片（Windows 端旧版同步来的剪贴板 DIB 位图 alpha 不可信）：
+     * 原图重写为不透明 PNG 并重新生成缩略图，否则列表/预览显示空白。启动时调用一次。 */
+    fun repairTransparentImages() {
+        db.rawQuery("SELECT id, type, content FROM entries WHERE type = 'image'", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val content = c.getString(2)
+                try {
+                    val f = File(content)
+                    if (!f.exists()) continue
+                    val bytes = f.readBytes()
+                    if (bytes.isEmpty()) continue
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+                    // alpha 通道存在且全 0（无任何不透明像素）→ 剪贴板 DIB 不可信 alpha，转不透明
+                    if (!bmp.hasAlpha()) continue
+                    val px = IntArray(bmp.width * bmp.height)
+                    bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                    var allZero = true
+                    for (j in px.indices) {
+                        if (android.graphics.Color.alpha(px[j]) != 0) { allZero = false; break }
+                    }
+                    if (!allZero) continue
+                    // alpha 全 0：剪贴板 DIB 不可信 alpha——丢弃 alpha 保留 RGB（与 Windows 端 Bgr24 直通等效）。
+                    // 用 inPremultiplied=false 重新解码，getPixels 才能拿到未预乘的 RGB（否则 alpha=0 时 RGB 已被预乘为 0）
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inPremultiplied = false
+                    }
+                    val raw = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        ?: continue
+                    val px2 = IntArray(raw.width * raw.height)
+                    raw.getPixels(px2, 0, raw.width, 0, 0, raw.width, raw.height)
+                    for (j in px2.indices) px2[j] = px2[j] or 0xFF000000.toInt()
+                    val opaque = Bitmap.createBitmap(px2, raw.width, raw.height, Bitmap.Config.ARGB_8888)
+                    val out = ByteArrayOutputStream()
+                    opaque.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    f.writeBytes(out.toByteArray())
+                    val thumb = makeThumb(out.toByteArray())
+                    db.execSQL("UPDATE entries SET thumb = ? WHERE id = ?",
+                        arrayOf(thumb, id.toString()))
+                } catch (_: Exception) { }
+            }
+        }
     }
 }

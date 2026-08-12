@@ -213,11 +213,14 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                                     menuTarget = entry
                                     textExpanded = false
                                 })
-                                DropdownMenu(
-                                    expanded = menuTarget?.id == entry.id,
-                                    onDismissRequest = { menuTarget = null }) {
-                                    EntryMenuContent(context, scope, snackbar, menuTarget!!) {
-                                        menuTarget = null
+                                val target = menuTarget
+                                if (target?.id == entry.id) {
+                                    DropdownMenu(
+                                        expanded = true,
+                                        onDismissRequest = { menuTarget = null }) {
+                                        EntryMenuContent(context, scope, snackbar, target) {
+                                            menuTarget = null
+                                        }
                                     }
                                 }
                             }
@@ -325,7 +328,12 @@ private fun EntryCard(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(entry.content, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                // 图片/文件条目只显示文件名（完整路径在 Content，预览/打开时用）
+                val display = if (entry.type == "image" || entry.type == "file")
+                    entry.content.substringAfterLast('/')
+                else
+                    entry.content
+                Text(display, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {

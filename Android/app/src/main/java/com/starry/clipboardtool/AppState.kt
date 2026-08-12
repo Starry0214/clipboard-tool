@@ -12,6 +12,7 @@ class AppState : Application() {
         instance = this
         store = LocalStore(this)
         store.cleanupOrphanFiles() // 启动清理历史遗留孤儿图片/同步文件
+        store.repairTransparentImages() // 修复 alpha 全 0 历史图片（Windows 端旧版同步来，列表/预览空白）
         prefs = getSharedPreferences("sync_settings", Context.MODE_PRIVATE)
         syncService = SyncService(this)
         // 已登录则自动启动同步（重启后无需重新登录）
