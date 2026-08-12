@@ -112,12 +112,82 @@ func TestCleanup(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid); err != nil {
 		t.Fatal(err)
 	}
-	n, err := s.Cleanup(now - 7*24*3600*1000)
+	n, err := s.Cleanup(uid, now-7*24*3600*1000)
 	if err != nil || n != 2 {
 		t.Fatalf("Cleanup = %d, %v; want 2", n, err)
 	}
 	if msgs, _ := s.MessagesSince(uid, 0); len(msgs) != 0 {
 		t.Fatalf("messages remain: %+v", msgs)
+	}
+}
+
+func TestCleanupSoftDelete(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+	now := time.Now().UnixMilli()
+
+	// 内容消息：old（超期非置顶，8 天前）
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"old"}`))
+	// 内容消息：被 delete 标记的 clip_image（含 media）
+	mid, _ := s.InsertMedia(uid, []byte("img"))
+	_, _ = s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d,"name":"a.png","size":3}`, mid)))
+	_, _ = s.InsertMessage(uid, did, "delete", []byte(`{"hash":"`+sha256Hex("img")+`"}`))
+	// 置顶内容：新消息，置顶
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"pinned"}`))
+	_ = s.UpsertPin(uid, sha256Hex("text\x00pinned"), true)
+	// clear 标记：清空时间点之前的内容
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"before-clear"}`))
+	_, _ = s.InsertMessage(uid, did, "clear", []byte(`{}`))
+
+	// 把 old 的 ts 改到 8 天前（超期）；media 一并改超期（media 独立 7 天保留期，超期且无引用才删）
+	_, _ = s.db.Exec(`UPDATE messages SET ts = ? WHERE payload = ?`, now-8*24*3600*1000, `{"text":"old"}`)
+	_, _ = s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid)
+
+	n, err := s.Cleanup(uid, now-7*24*3600*1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("expected cleanup to delete something")
+	}
+	// old（超期）已删、delete 标记的 clip_image 已删、before-clear 被 clear 标记删 → 只剩置顶的 clip_text
+	var clipTextCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE type='clip_text'`).Scan(&clipTextCount); err != nil {
+		t.Fatal(err)
+	}
+	if clipTextCount != 1 {
+		t.Fatalf("expected exactly 1 clip_text (pinned), got %d", clipTextCount)
+	}
+	// delete 标记的 clip_image 已删
+	var imgCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE type='clip_image'`).Scan(&imgCount); err != nil {
+		t.Fatal(err)
+	}
+	if imgCount != 0 {
+		t.Fatalf("delete-marked clip_image should be gone, got %d", imgCount)
+	}
+	// 其 media 无引用应被删
+	var mediaCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM media`).Scan(&mediaCount); err != nil {
+		t.Fatal(err)
+	}
+	if mediaCount != 0 {
+		t.Fatalf("expected media cleaned, got %d", mediaCount)
+	}
+	// 用户隔离：用户 B 的数据不受用户 A 清理影响
+	uid2, _ := s.CreateUser("bob", "hash2")
+	did2, _ := s.CreateDevice(uid2, "phone2", "th2")
+	_, _ = s.InsertMessage(uid2, did2, "clip_text", []byte(`{"text":"other"}`))
+	if _, err := s.Cleanup(uid, now-7*24*3600*1000); err != nil {
+		t.Fatal(err)
+	}
+	var otherCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE user_id=?`, uid2).Scan(&otherCount); err != nil {
+		t.Fatal(err)
+	}
+	if otherCount != 1 {
+		t.Fatalf("user B data affected by user A cleanup: %d", otherCount)
 	}
 }
 

@@ -290,16 +290,61 @@ func (s *Store) GetMedia(userID, mediaID int64) ([]byte, error) {
 	return data, err
 }
 
-func (s *Store) Cleanup(olderThan int64) (int, error) {
-	res, err := s.db.Exec(`DELETE FROM messages WHERE ts < ?`, olderThan)
+// AllUserIDs 返回有数据的用户列表（cleanup 按用户遍历，严格用户隔离）。
+func (s *Store) AllUserIDs() ([]int64, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT user_id FROM messages UNION SELECT DISTINCT user_id FROM media`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Cleanup 软删除：删除该用户被 delete/clear 标记的内容消息（置顶除外）、超期消息、无引用超期 media。
+// 所有 SQL 均带 user_id，严格用户隔离；置顶内容（pins.pinned=1）永不清理。
+func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
+	// 1) 被 delete 记录标记的内容消息（delete 记录的 hash 存于 messages.hash 列）
+	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+		AND hash IN (SELECT hash FROM messages WHERE user_id = ? AND type = 'delete')`, userID, userID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	res, err = s.db.Exec(`DELETE FROM media WHERE created_at < ?`, olderThan)
+
+	// 2) 最近一次 clear 时间点之前的非置顶内容消息
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+		AND ts <= (SELECT COALESCE(MAX(ts), 0) FROM messages WHERE user_id = ? AND type = 'clear')
+		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, userID, userID)
 	if err != nil {
 		return 0, err
 	}
 	m, _ := res.RowsAffected()
-	return int(n + m), nil
+	n += m
+
+	// 3) 超期消息兜底（delete/pin/clear 控制消息与超期内容；置顶内容保留）
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND ts < ?
+		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, olderThan, userID)
+	if err != nil {
+		return 0, err
+	}
+	k, _ := res.RowsAffected()
+	n += k
+
+	// 4) 无引用且超期的 media（被现存 clip_image/clip_file 消息引用的保留；内容消息已删则引用消失）
+	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ? AND id NOT IN (
+		SELECT DISTINCT CAST(json_extract(payload, '$.mediaId') AS INTEGER)
+		FROM messages WHERE user_id = ? AND type IN ('clip_image', 'clip_file'))`, userID, olderThan, userID)
+	if err != nil {
+		return 0, err
+	}
+	l, _ := res.RowsAffected()
+	return int(n + l), nil
 }
