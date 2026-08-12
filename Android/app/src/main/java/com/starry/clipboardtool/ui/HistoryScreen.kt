@@ -30,10 +30,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -85,7 +85,8 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
     var typeFilter by remember { mutableStateOf("") } // "" | text | image | file
     var sourceFilter by remember { mutableStateOf("") } // "" | local | pc
     var sourceMenuOpen by remember { mutableStateOf(false) }
-    var deleteTarget by remember { mutableStateOf<Entry?>(null) }
+    var menuTarget by remember { mutableStateOf<Entry?>(null) } // 长按菜单条目
+    var textExpanded by remember { mutableStateOf(false) } // 文本条目在菜单内展开全文
     var selecting by remember { mutableStateOf(false) } // 多选模式
     var selectedIds by remember { mutableStateOf(setOf<Long>()) }
     var batchDelete by remember { mutableStateOf(false) } // 多选删除弹窗
@@ -204,12 +205,22 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                                 onClick = { toggle(entry.id) },
                                 onLongClick = { toggle(entry.id) })
                         } else {
-                            EntryCard(entry, onClick = {
-                                ClipboardEvents.writeClip(context, entry, AppState.store)
-                                scope.launch { snackbar.showSnackbar("已写入剪贴板") }
-                            }, onLongClick = {
-                                deleteTarget = entry
-                            })
+                            Box {
+                                EntryCard(entry, onClick = {
+                                    ClipboardEvents.writeClip(context, entry, AppState.store)
+                                    scope.launch { snackbar.showSnackbar("已写入剪贴板") }
+                                }, onLongClick = {
+                                    menuTarget = entry
+                                    textExpanded = false
+                                })
+                                DropdownMenu(
+                                    expanded = menuTarget?.id == entry.id,
+                                    onDismissRequest = { menuTarget = null }) {
+                                    EntryMenuContent(context, scope, snackbar, menuTarget!!) {
+                                        menuTarget = null
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -242,53 +253,6 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                 }
             }
         }
-    }
-
-    // 单条长按对话框：保存到下载（图片/文件）/ 本地删除 / 彻底删除（同步删除服务器与其他设备）
-    deleteTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("条目操作") },
-            text = {
-                Column {
-                    Text(if (target.type == "file")
-                        "文件条目仅支持本地删除（文件无法跨端彻底删除）。"
-                    else
-                        "本地删除：仅移除本机记录。\n彻底删除：同步移除服务器与其他设备上的相同内容。")
-                    if (target.type == "image" || target.type == "file") {
-                        Spacer(Modifier.height(12.dp))
-                        OutlinedButton(
-                            onClick = {
-                                val t = target
-                                deleteTarget = null
-                                scope.launch {
-                                    val err = withContext(Dispatchers.IO) {
-                                        MediaSaver.saveToDownloads(context, t)
-                                    }
-                                    snackbar.showSnackbar(err ?: "已保存到下载目录：${if (t.type == "image") "剪贴板_${t.id}.png" else t.content.substringAfterLast('/')}")
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()) {
-                            Text("保存到下载目录")
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Row {
-                    if (target.type != "file") {
-                        TextButton(onClick = {
-                            AppState.syncService?.deleteEntry(target, fully = true)
-                            deleteTarget = null
-                        }) { Text("彻底删除") }
-                    }
-                    TextButton(onClick = {
-                        AppState.syncService?.deleteEntry(target, fully = false)
-                        deleteTarget = null
-                    }) { Text("本地删除") }
-                    TextButton(onClick = { deleteTarget = null }) { Text("取消") }
-                }
-            })
     }
 
     // 多选批量删除对话框
@@ -411,5 +375,103 @@ private fun groupLabel(ts: Long): String {
         now - ts < day -> "今天"
         now - ts < 2 * day -> "昨天"
         else -> date
+    }
+}
+
+/** 长按菜单内容：预览（图片/文件系统打开、文本内嵌展开）→ 保存到下载 → 彻底/本地删除 → 取消。 */
+@Composable
+private fun EntryMenuContent(context: android.content.Context,
+                             scope: kotlinx.coroutines.CoroutineScope,
+                             snackbar: SnackbarHostState,
+                             entry: Entry,
+                             onDismiss: () -> Unit) {
+    // 预览区：不可交互的自定义区块（不用 enabled=false 菜单项，避免 Material3 灰色半透明）
+    when (entry.type) {
+        "image" -> {
+            val bmp = remember(entry.id) {
+                entry.thumb?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+            }
+            if (bmp != null) {
+                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center) {
+                    Image(bmp.asImageBitmap(), contentDescription = "图片预览",
+                        modifier = Modifier.size(96.dp).clip(RoundedCornerShape(10.dp)))
+                }
+            }
+        }
+        "text" -> {
+            // 文本条目：菜单内嵌展开全文（预览区，灰化会看不清内容所以用正常色）
+            Text(entry.content,
+                maxLines = 8,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
+        }
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+    if (entry.type != "text") {
+        DropdownMenuItem(
+            text = { Text("预览") },
+            onClick = {
+                onDismiss()
+                MediaPreview.open(context, entry)?.let { msg ->
+                    scope.launch { snackbar.showSnackbar(msg) }
+                }
+            })
+    }
+    if (entry.type == "image" || entry.type == "file") {
+        DropdownMenuItem(
+            text = { Text("保存到下载目录") },
+            onClick = {
+                onDismiss()
+                scope.launch {
+                    val err = withContext(Dispatchers.IO) {
+                        MediaSaver.saveToDownloads(context, entry)
+                    }
+                    snackbar.showSnackbar(err ?: "已保存到下载目录：${if (entry.type == "image") "剪贴板_${entry.id}.png" else entry.content.substringAfterLast('/')}")
+                }
+            })
+    }
+    if (entry.type != "file") {
+        DropdownMenuItem(
+            text = { Text("彻底删除") },
+            onClick = {
+                AppState.syncService?.deleteEntry(entry, fully = true)
+                onDismiss()
+            })
+    }
+    DropdownMenuItem(
+        text = { Text("本地删除") },
+        onClick = {
+            AppState.syncService?.deleteEntry(entry, fully = false)
+            onDismiss()
+        })
+    DropdownMenuItem(
+        text = { Text("取消") },
+        onClick = { onDismiss() })
+}
+
+/** 调用系统应用打开图片/文件条目（FileProvider 暴露，ACTION_VIEW）。成功返回 null。 */
+object MediaPreview {
+    fun open(context: android.content.Context, entry: Entry): String? {
+        val f = java.io.File(entry.content)
+        if (!f.exists()) return "原文件已不存在，无法预览"
+        return try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context, "${context.packageName}.fileprovider", f)
+            val mime = if (entry.type == "image")
+                "image/*"
+            else
+                context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+            null
+        } catch (e: Exception) {
+            "没有可用的应用打开此文件（${e.message}）"
+        }
     }
 }
