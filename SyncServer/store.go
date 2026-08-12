@@ -270,6 +270,20 @@ func (s *Store) MediaHash(userID, mediaID int64) (string, bool) {
 	return h.String, true
 }
 
+// UpsertPin 置顶/取消置顶（幂等，按 user_id+hash 维度）。
+func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
+	_, err := s.db.Exec(`INSERT INTO pins(user_id, hash, pinned, updated_at) VALUES(?, ?, ?, ?)
+		ON CONFLICT(user_id, hash) DO UPDATE SET pinned = excluded.pinned, updated_at = excluded.updated_at`,
+		userID, hash, pinned, time.Now().UnixMilli())
+	return err
+}
+
+// DeletePin 彻底删除置顶条目时移除其置顶标记（软删除，内容由 cleanup 清除）。
+func (s *Store) DeletePin(userID int64, hash string) error {
+	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, hash)
+	return err
+}
+
 func (s *Store) GetMedia(userID, mediaID int64) ([]byte, error) {
 	var data []byte
 	err := s.db.QueryRow(`SELECT data FROM media WHERE id = ? AND user_id = ?`, mediaID, userID).Scan(&data)

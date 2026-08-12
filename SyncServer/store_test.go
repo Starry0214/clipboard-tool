@@ -210,3 +210,53 @@ func TestInsertMessageHash(t *testing.T) {
 		t.Fatalf("delete hash = %q, want abc123", delHash)
 	}
 }
+
+func TestPinUpsert(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	if err := s.UpsertPin(uid, "h1", true); err != nil {
+		t.Fatal(err)
+	}
+	var pinned int
+	if err := s.db.QueryRow(`SELECT pinned FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned != 1 {
+		t.Fatal("pinned should be 1")
+	}
+	// 更新为取消置顶
+	if err := s.UpsertPin(uid, "h1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT pinned FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned != 0 {
+		t.Fatal("pinned should be 0 after unpin")
+	}
+	// DeletePin 移除记录
+	if err := s.DeletePin(uid, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("pin record should be gone")
+	}
+	// 用户隔离：用户 A 的 pin 不受用户 B 的 delete 影响
+	if err := s.UpsertPin(uid, "h2", true); err != nil {
+		t.Fatal(err)
+	}
+	uid2, _ := s.CreateUser("bob", "hash2")
+	if err := s.DeletePin(uid2, "h2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pins WHERE user_id=? AND hash='h2'`, uid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatal("user A's pin must survive user B's delete")
+	}
+}

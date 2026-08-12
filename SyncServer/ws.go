@@ -117,6 +117,29 @@ func (c *conn) readLoop(a *app) {
 		if err := json.Unmarshal(data, &in); err != nil || in.Type == "" {
 			continue
 		}
+		// 特殊消息处理（软删除策略：不立即物理删除内容，只落标记；真正清除由 cleanup 执行）
+		switch in.Type {
+		case "pin":
+			var p struct {
+				Hash   string `json:"hash"`
+				Pinned bool   `json:"pinned"`
+			}
+			if json.Unmarshal(in.Payload, &p) == nil && p.Hash != "" {
+				if err := a.store.UpsertPin(c.userID, p.Hash, p.Pinned); err != nil {
+					log.Printf("upsert pin: %v", err)
+				}
+			}
+		case "delete":
+			// 彻底删除：清除该 hash 的置顶标记（内容消息与 media 由 cleanup 按标记清除）
+			var p struct {
+				Hash string `json:"hash"`
+			}
+			if json.Unmarshal(in.Payload, &p) == nil && p.Hash != "" {
+				if err := a.store.DeletePin(c.userID, p.Hash); err != nil {
+					log.Printf("delete pin: %v", err)
+				}
+			}
+		}
 		if _, err := a.store.InsertMessage(c.userID, c.deviceID, in.Type, in.Payload); err != nil {
 			log.Printf("insert message: %v", err)
 			continue
