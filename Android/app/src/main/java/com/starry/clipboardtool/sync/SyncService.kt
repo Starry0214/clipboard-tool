@@ -282,8 +282,8 @@ class SyncService(private val context: Context) {
                 delay(3000)
                 return@repeat
             }
-            val name = if (entry.type == "image") "剪贴板_${entry.id}.png"
-            else f.name
+            // 图片/文件都用文件名（可读，避免另一端显示 UUID/哈希名）
+            val name = f.name
             if (c.sendClipMedia(if (entry.type == "image") "clip_image" else "clip_file",
                     mediaId, name, bytes.size.toLong())) return true
             delay(3000)
@@ -366,7 +366,8 @@ class SyncService(private val context: Context) {
             "clip_image" -> {
                 val id = m.mediaId?.toLongOrNull() ?: return
                 val bytes = c.downloadMedia(id) ?: return
-                val path = store.saveImageFile(bytes)
+                // 用服务器传来的名称（Windows 端 image_{id}.png），不显示 UUID 哈希名
+                val path = store.saveRemoteFile(m.name ?: "image.png", bytes)
                 val entry = Entry(type = "image", content = path, source = "pc",
                     thumb = store.makeThumb(bytes),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
