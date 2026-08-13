@@ -261,29 +261,20 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
     // 多选批量删除对话框
     if (batchDelete) {
         val selected = entries.filter { it.id in selectedIds }
-        val hasFile = selected.any { it.type == "file" }
         AlertDialog(
             onDismissRequest = { batchDelete = false },
             title = { Text("删除 ${selected.size} 条记录") },
             text = {
-                Text(if (hasFile)
-                    "本地删除：仅移除本机记录。\n彻底删除：文本/图片同步移除服务器与其他设备上的相同内容（文件条目仅本地删除）。"
-                else
-                    "本地删除：仅移除本机记录。\n彻底删除：同步移除服务器与其他设备上的相同内容。")
+                Text("本地删除：仅移除本机记录。\n彻底删除：图片/文件按内容同步删除服务器与其他设备上的相同内容。")
             },
             confirmButton = {
                 Row {
-                    if (!hasFile) {
-                        TextButton(onClick = {
-                            selected.forEach { AppState.syncService?.deleteEntry(it, fully = true) }
-                            exitSelection()
-                        }) { Text("彻底删除") }
-                    }
                     TextButton(onClick = {
-                        selected.forEach { entry ->
-                            // 文件条目无法跨端彻底删除，固定本地删除
-                            AppState.syncService?.deleteEntry(entry, fully = entry.type != "file")
-                        }
+                        selected.forEach { AppState.syncService?.deleteEntry(it, fully = true) }
+                        exitSelection()
+                    }) { Text("彻底删除") }
+                    TextButton(onClick = {
+                        selected.forEach { AppState.syncService?.deleteEntry(it, fully = false) }
                         exitSelection()
                     }) { Text("本地删除") }
                     TextButton(onClick = { batchDelete = false }) { Text("取消") }
@@ -418,6 +409,12 @@ private fun EntryMenuContent(context: android.content.Context,
         }
     }
     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+    DropdownMenuItem(
+        text = { Text(if (entry.pinned) "取消置顶" else "置顶") },
+        onClick = {
+            AppState.syncService?.setPinned(entry, !entry.pinned)
+            onDismiss()
+        })
     if (entry.type != "text") {
         DropdownMenuItem(
             text = { Text("预览") },
