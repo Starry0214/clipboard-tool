@@ -7,4 +7,5 @@ data class Entry(
     val thumb: ByteArray? = null,
     val source: String = "local", // local | pc
     val createdAt: Long = 0,
+    val pinned: Boolean = false,
 )

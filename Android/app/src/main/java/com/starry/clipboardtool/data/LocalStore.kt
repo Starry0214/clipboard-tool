@@ -24,9 +24,18 @@ class LocalStore(context: Context) {
                 hash TEXT NOT NULL DEFAULT '',
                 thumb BLOB NULL,
                 source TEXT NOT NULL DEFAULT 'local',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
             );
             """.trimIndent())
+        // 存量库迁移：补 pinned 列（幂等）
+        val cols = HashSet<String>()
+        db.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+            while (c.moveToNext()) cols.add(c.getString(1))
+        }
+        if ("pinned" !in cols) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     /** 保存剪贴板图片：可读文件名（剪贴板_时间戳.png）而非 UUID——列表显示名称时避免哈希值；
@@ -134,25 +143,27 @@ class LocalStore(context: Context) {
         }
         if (!type.isNullOrEmpty()) { where += "type = ?"; args += type }
         if (!source.isNullOrEmpty()) { where += "source = ?"; args += source }
-        val sql = "SELECT id, type, content, thumb, source, created_at FROM entries" +
+        val sql = "SELECT id, type, content, thumb, source, created_at, pinned FROM entries" +
             (if (where.isEmpty()) "" else " WHERE ${where.joinToString(" AND ")}") +
-            " ORDER BY created_at DESC"
+            " ORDER BY pinned DESC, created_at DESC"
         val list = mutableListOf<Entry>()
         db.rawQuery(sql, args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
                 list += Entry(
                     id = c.getLong(0), type = c.getString(1), content = c.getString(2),
-                    thumb = c.getBlob(3), source = c.getString(4), createdAt = c.getLong(5))
+                    thumb = c.getBlob(3), source = c.getString(4), createdAt = c.getLong(5),
+                    pinned = c.getInt(6) != 0)
             }
         }
         return list
     }
 
     fun getById(id: Long): Entry? {
-        db.rawQuery("SELECT id, type, content, thumb, source, created_at FROM entries WHERE id = ?",
+        db.rawQuery("SELECT id, type, content, thumb, source, created_at, pinned FROM entries WHERE id = ?",
             arrayOf(id.toString())).use { c ->
             if (!c.moveToFirst()) return null
-            return Entry(c.getLong(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getLong(5))
+            return Entry(c.getLong(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getLong(5),
+                pinned = c.getInt(6) != 0)
         }
     }
 
@@ -163,9 +174,19 @@ class LocalStore(context: Context) {
     }
 
     fun clear() {
-        db.execSQL("DELETE FROM entries")
-        imagesDir.listFiles()?.forEach { it.delete() }
-        filesDir.listFiles()?.forEach { it.delete() }
+        // 保留置顶条目（与 Windows 端语义一致）；其文件由 cleanupOrphanFiles 保留
+        db.execSQL("DELETE FROM entries WHERE pinned = 0")
+        cleanupOrphanFiles()
+    }
+
+    fun setPinned(id: Long, pinned: Boolean) {
+        db.execSQL("UPDATE entries SET pinned = ? WHERE id = ?",
+            arrayOf(if (pinned) 1 else 0, id.toString()))
+    }
+
+    fun setPinnedByHash(hash: String, pinned: Boolean) {
+        db.execSQL("UPDATE entries SET pinned = ? WHERE hash = ?",
+            arrayOf(if (pinned) 1 else 0, hash))
     }
 
     /** 清理 images/files 目录中数据库已无对应条目的孤儿文件（历史 bug 残留），启动时调用一次。 */
