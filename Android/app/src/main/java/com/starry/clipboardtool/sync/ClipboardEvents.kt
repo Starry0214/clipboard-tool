@@ -35,7 +35,9 @@ object ClipboardEvents {
             val isImage = uri.toString().contains("image") || clip.description.getMimeType(0)?.startsWith("image/") == true
             val bytes = readUriBytes(context, uri) ?: return null
             if (isImage || isPngBytes(bytes)) {
-                val path = store.saveImageFile(bytes)
+                // 剪贴板 uri 图片优先用原始文件名（如相册复制有 DISPLAY_NAME），纯位图无名字才回退时间戳
+                val name = queryName(context, uri) ?: "剪贴板_${System.currentTimeMillis() / 1000}.png"
+                val path = store.saveRemoteFile(name, bytes)
                 return Entry(
                     type = "image", content = path, source = "local",
                     thumb = store.makeThumb(bytes), createdAt = now)
@@ -83,7 +85,9 @@ object ClipboardEvents {
             if (bytes == null) continue
             val mime = intent.type ?: runCatching { context.contentResolver.getType(uri) }.getOrNull()
             if (mime?.startsWith("image/") == true || isPngBytes(bytes)) {
-                val path = store.saveImageFile(bytes)
+                // 图片优先用原始文件名（分享来源 URI 可查 DISPLAY_NAME），无名字才回退时间戳
+                val name = queryName(context, uri) ?: "剪贴板_${System.currentTimeMillis() / 1000}.png"
+                val path = store.saveRemoteFile(name, bytes)
                 entries += Entry(type = "image", content = path, source = "local",
                     thumb = store.makeThumb(bytes), createdAt = now)
             } else {
