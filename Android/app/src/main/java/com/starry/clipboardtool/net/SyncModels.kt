@@ -14,6 +14,7 @@ data class SyncMessage(
     val name: String?,
     val size: Long,
     val hash: String? = null,
+    val pinned: Boolean? = null,
 )
 
 fun parseSyncMessage(json: String): SyncMessage {
@@ -22,6 +23,7 @@ fun parseSyncMessage(json: String): SyncMessage {
     var mediaId: String? = null
     var name: String? = null
     var hash: String? = null
+    var pinned: Boolean? = null
     var size = 0L
     if (o.has("payload")) {
         val p = o.optJSONObject("payload")
@@ -31,6 +33,7 @@ fun parseSyncMessage(json: String): SyncMessage {
             if (p.has("name")) name = p.getString("name")
             if (p.has("size")) size = p.getLong("size")
             if (p.has("hash")) hash = p.getString("hash")
+            if (p.has("pinned")) pinned = p.getBoolean("pinned")
         }
     }
     return SyncMessage(
@@ -38,5 +41,5 @@ fun parseSyncMessage(json: String): SyncMessage {
         originDeviceId = o.optLong("originDeviceId", 0),
         seq = o.optLong("seq", 0),
         ts = o.optLong("ts", 0),
-        text = text, mediaId = mediaId, name = name, size = size, hash = hash)
+        text = text, mediaId = mediaId, name = name, size = size, hash = hash, pinned = pinned)
 }

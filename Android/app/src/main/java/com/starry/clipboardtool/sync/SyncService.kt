@@ -346,6 +346,21 @@ class SyncService(private val context: Context) {
         main.post { onHistoryChanged() }
     }
 
+    /** 置顶/取消置顶：本地设置 + 发 pin 消息（跨端同步）。 */
+    fun setPinned(entry: Entry, pinned: Boolean) {
+        val store = AppState.store
+        store.setPinned(entry.id, pinned)
+        val hash = store.hashForSync(entry)
+        scope.launch {
+            val c = client ?: return@launch
+            repeat(3) { attempt ->
+                if (c.sendPin(hash, pinned)) return@launch
+                delay(3000)
+            }
+        }
+        main.post { onHistoryChanged() }
+    }
+
     private suspend fun applyRemote(m: SyncMessage, writeClipboard: Boolean) {
         android.util.Log.d("ClipSync", "applyRemote ${m.type} seq=${m.seq} writeClip=$writeClipboard")
         val store = AppState.store
@@ -354,6 +369,15 @@ class SyncService(private val context: Context) {
             "delete" -> {
                 val hash = m.hash ?: return
                 store.deleteByHash(hash)
+                main.post { onHistoryChanged() }
+            }
+            "pin" -> {
+                val hash = m.hash ?: return
+                store.setPinnedByHash(hash, m.pinned == true)
+                main.post { onHistoryChanged() }
+            }
+            "clear" -> {
+                store.clear()
                 main.post { onHistoryChanged() }
             }
             "clip_text" -> {

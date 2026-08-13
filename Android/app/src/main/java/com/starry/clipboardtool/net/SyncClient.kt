@@ -185,6 +185,11 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         return send("""{"type":"delete","payload":$payload}""")
     }
 
+    fun sendPin(hash: String, pinned: Boolean): Boolean {
+        val payload = JSONObject().put("hash", hash).put("pinned", pinned)
+        return send("""{"type":"pin","payload":$payload}""")
+    }
+
     private fun send(json: String): Boolean {
         if (!connected) return false
         val ws = synchronized(this) { ws }
