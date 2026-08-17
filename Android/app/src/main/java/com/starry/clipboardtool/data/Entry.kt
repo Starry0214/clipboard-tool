@@ -6,6 +6,8 @@ data class Entry(
     val content: String = "",
     val thumb: ByteArray? = null,
     val source: String = "local", // local | pc
+    /** 内容哈希（入库时计算，跨端删除/置顶的身份依据）。 */
+    val hash: String = "",
     val createdAt: Long = 0,
     val pinned: Boolean = false,
 )

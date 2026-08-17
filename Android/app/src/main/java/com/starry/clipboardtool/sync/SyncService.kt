@@ -329,14 +329,17 @@ class SyncService(private val context: Context) {
         return false
     }
 
-    /** 删除条目：本地删除或彻底删除（本地按 id 删保证删掉；服务器按内容哈希删并广播到其他设备）。 */
+    /** 删除条目：本地删除或彻底删除（本地按 id 删保证删掉；服务器按内容哈希删并广播到其他设备）。
+     * 同步 hash 必须在删除前确定（删除会删文件，之后读不到）；用入库原始 hash 而非重读当前文件（文件被改写后仍正确）。 */
     fun deleteEntry(entry: Entry, fully: Boolean) {
         val store = AppState.store
+        val syncHash = store.syncHashFor(entry)
         store.delete(entry.id)
         if (fully) {
-            val hash = store.hashForSync(entry)
+            val hash = syncHash
             scope.launch {
                 val c = client ?: return@launch
+                if (hash == null) return@launch
                 repeat(3) { attempt ->
                     if (c.sendDelete(hash)) return@launch
                     delay(3000)
@@ -346,13 +349,14 @@ class SyncService(private val context: Context) {
         main.post { onHistoryChanged() }
     }
 
-    /** 置顶/取消置顶：本地设置 + 发 pin 消息（跨端同步）。 */
+    /** 置顶/取消置顶：本地设置 + 发 pin 消息（跨端同步）。用入库原始 hash，文件被改写后仍正确。 */
     fun setPinned(entry: Entry, pinned: Boolean) {
         val store = AppState.store
         store.setPinned(entry.id, pinned)
-        val hash = store.hashForSync(entry)
+        val hash = store.syncHashFor(entry)
         scope.launch {
             val c = client ?: return@launch
+            if (hash == null) return@launch
             repeat(3) { attempt ->
                 if (c.sendPin(hash, pinned)) return@launch
                 delay(3000)

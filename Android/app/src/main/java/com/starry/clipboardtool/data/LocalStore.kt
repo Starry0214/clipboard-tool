@@ -100,6 +100,24 @@ class LocalStore(context: Context) {
     /** 跨端同步用内容哈希（与服务器/Windows 算法一致：文本 type\0content、图片字节）。 */
     fun hashForSync(e: Entry): String = hashOf(e)
 
+    /** 跨端同步身份哈希：优先用入库时记录的原始内容哈希（文件被外部改写/自愈重写后仍与服务器一致）；
+     * 旧数据若存的是路径降级哈希（文件不可读时产生，等于 sha256(content 字符串)）则识别丢弃；
+     * 文件在时按内容重算，否则返回 null（调用方不发，避免发路径哈希）。 */
+    fun syncHashFor(e: Entry): String? {
+        val stored = e.hash
+        if (stored.isNotEmpty()) {
+            val pathFallback = MessageDigest.getInstance("SHA-256")
+                .digest(e.content.toByteArray()).joinToString("") { "%02x".format(it) }
+            if (!stored.equals(pathFallback, ignoreCase = true)) return stored
+        }
+        return if (e.type == "image" || e.type == "file") {
+            val f = File(e.content)
+            if (f.exists()) hashOf(e) else null
+        } else {
+            hashOf(e)
+        }
+    }
+
     /** 按内容哈希删除条目（同步删除用），并清理图片文件。 */
     fun deleteByHash(hash: String) {
         db.rawQuery("SELECT type, content FROM entries WHERE hash = ?", arrayOf(hash)).use { c ->
@@ -143,7 +161,7 @@ class LocalStore(context: Context) {
         }
         if (!type.isNullOrEmpty()) { where += "type = ?"; args += type }
         if (!source.isNullOrEmpty()) { where += "source = ?"; args += source }
-        val sql = "SELECT id, type, content, thumb, source, created_at, pinned FROM entries" +
+        val sql = "SELECT id, type, content, hash, thumb, source, created_at, pinned FROM entries" +
             (if (where.isEmpty()) "" else " WHERE ${where.joinToString(" AND ")}") +
             " ORDER BY pinned DESC, created_at DESC"
         val list = mutableListOf<Entry>()
@@ -151,19 +169,20 @@ class LocalStore(context: Context) {
             while (c.moveToNext()) {
                 list += Entry(
                     id = c.getLong(0), type = c.getString(1), content = c.getString(2),
-                    thumb = c.getBlob(3), source = c.getString(4), createdAt = c.getLong(5),
-                    pinned = c.getInt(6) != 0)
+                    hash = c.getString(3), thumb = c.getBlob(4), source = c.getString(5), createdAt = c.getLong(6),
+                    pinned = c.getInt(7) != 0)
             }
         }
         return list
     }
 
     fun getById(id: Long): Entry? {
-        db.rawQuery("SELECT id, type, content, thumb, source, created_at, pinned FROM entries WHERE id = ?",
+        db.rawQuery("SELECT id, type, content, hash, thumb, source, created_at, pinned FROM entries WHERE id = ?",
             arrayOf(id.toString())).use { c ->
             if (!c.moveToFirst()) return null
-            return Entry(c.getLong(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getLong(5),
-                pinned = c.getInt(6) != 0)
+            // 位置参数顺序：id, type, content, thumb, source, hash, createdAt, pinned
+            return Entry(c.getLong(0), c.getString(1), c.getString(2), c.getBlob(4), c.getString(5), c.getString(3), c.getLong(6),
+                pinned = c.getInt(7) != 0)
         }
     }
 
