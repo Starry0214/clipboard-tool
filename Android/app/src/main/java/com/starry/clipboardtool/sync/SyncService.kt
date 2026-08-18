@@ -386,7 +386,10 @@ class SyncService(private val context: Context) {
             }
             "clip_text" -> {
                 val text = m.text ?: return
-                val entry = Entry(type = "text", content = text, source = "pc",
+                // 自己发的消息（HTTP 轮询/重连补拉会把本设备历史拉回来）标 source=local，
+                // 否则本机历史会以 pc 身份重复入库（与 Windows 端对齐的修复）
+                val src = if (m.originDeviceId == AppState.deviceId) "local" else "pc"
+                val entry = Entry(type = "text", content = text, source = src,
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
                 store.addIfAbsent(entry)
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
@@ -396,7 +399,8 @@ class SyncService(private val context: Context) {
                 val bytes = c.downloadMedia(id) ?: return
                 // 用服务器传来的名称（Windows 端 image_{id}.png），不显示 UUID 哈希名
                 val path = store.saveRemoteFile(m.name ?: "image.png", bytes)
-                val entry = Entry(type = "image", content = path, source = "pc",
+                val src = if (m.originDeviceId == AppState.deviceId) "local" else "pc"
+                val entry = Entry(type = "image", content = path, source = src,
                     thumb = store.makeThumb(bytes),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
                 if (!store.addIfAbsent(entry)) File(path).delete()
@@ -406,7 +410,8 @@ class SyncService(private val context: Context) {
                 val id = m.mediaId?.toLongOrNull() ?: return
                 val bytes = c.downloadMedia(id) ?: return
                 val path = store.saveRemoteFile(m.name ?: "file.bin", bytes)
-                val entry = Entry(type = "file", content = path, source = "pc",
+                val src = if (m.originDeviceId == AppState.deviceId) "local" else "pc"
+                val entry = Entry(type = "file", content = path, source = src,
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
                 if (!store.addIfAbsent(entry)) File(path).delete()
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
