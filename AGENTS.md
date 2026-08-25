@@ -18,7 +18,8 @@
 - **清空保留置顶**：`ClipboardStore.Clear()` 与 `Trim()` 一样有置顶保护（`WHERE pinned = 0`），清空只删非置顶条目，置顶条目及其图片文件保留。确认对话框文案明确提示"置顶条目将保留"。
 - **热键双轨**：Win 修饰键（如 Win+V）走低级键盘钩子 `KeyboardHook`（系统硬绑定热键 RegisterHotKey 会失败）；其他修饰键走 RegisterHotKey。设置里 `UseWinV` 勾选项优先。
 - **悬浮列表窗口复用**：所有关闭路径用 `Hide()`，**绝不能用 `Close()`**（WPF 窗口 Close 后不能再 Show）。
-- **Overlay 弹出位置用物理像素 + `SetWindowPos`**（cursor/WorkingArea 是物理像素，WPF Left/Top 是逻辑单位，直接赋值会在非 100% DPI 下偏移）。
+- **Overlay 弹出位置用物理像素 + `SetWindowPos`**（cursor/WorkingArea 是物理像素，WPF Left/Top 是逻辑单位，直接赋值会在非 100% DPI 下偏移）。**多显示器混合 DPI（2026-08-25 重写 ShowAt）**：①DPI 必须取鼠标所在目标屏的 `MonitorFromPoint+GetDpiForMonitor(MDT_EFFECTIVE_DPI)`——窗口当前屏 DPI 在跨屏呼出时是错的，会导致尺寸算错、翻转失效、跨屏；②显示前预置 Left/Top=光标/DPI，防首帧闪现于上次位置；③定位只用逻辑属性赋值，**禁与 SetWindowPos 混用**（预置属性被 WPF 延迟到 Loaded 回写，会把原生移动拽回光标处，时序竞态时灵时不灵）；④列表虚拟化必须保持开启，关闭后全量实现+缩略图解码卡 UI ~15s；⑤列表项异步实现导致高度分阶段增长，尾部有 DispatcherTimer(90ms) 收敛监视循环按最新尺寸重定位，勿删。
+- **pwsh 沙箱下原生 exe 禁用 `2>&1`/`>` 重定向**：会触发 "Program 'dotnet.exe' failed to run: StandardOutputEncoding is only supported..." 假失败且错误只在 stderr；裸跑命令即可拿完整输出。编译器子进程（csc.exe）被沙箱拒绝启动报 MSB3883 拒绝访问，需 danger-full-access 提权构建。测试脚本 `.tools/test_overlay_rect.ps1` 可钉住光标枚举弹窗矩形验证多屏定位。
 - **XAML 初始化顺序陷阱**：`IsChecked="True"` 写在 XAML 里会在 `InitializeComponent()` 期间触发事件，此时其他控件（如 ListBox）尚未创建 → NullReferenceException 闪退。初始选中态必须在构造函数 `InitializeComponent()` 之后设置。
 - csproj 移除了 WinForms/Drawing 的全局隐式 using（`Using Remove`），用到 `System.Drawing`/`System.Windows.Forms`/`System.Diagnostics`/`System.Net.Http` 的文件需显式 using（`System.IO` 保留）。
 - **剪贴板 32bpp DIB 位图 alpha 通道不可信**：部分来源（浏览器/截图工具等）复制时 alpha 全 0 但 RGB 内容有效——画图/查看器忽略 alpha 显示正常，但 WPF/Compose 渲染会全透明（列表"没有缩略图"、粘贴到文档空白）。`ClipboardMonitor.FixUntrustedAlpha` 检测 alpha 全 0 → 转不透明 Bgr24；真透明 PNG（alpha 混合值）保留。启动时 `SyncService.RepairMissingThumbs` 全量自愈（thumb 缺失或全透明都重生成，原图重写为不透明）。

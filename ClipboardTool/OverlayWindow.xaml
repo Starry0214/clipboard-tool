@@ -151,7 +151,7 @@
             <!-- 分隔线 -->
             <Separator DockPanel.Dock="Top" Background="#E8E8E8" Margin="12,0"/>
 
-            <!-- 历史列表 -->
+            <!-- 历史列表（保持虚拟化：条目多且含图片，关掉后全量实现+解码会卡 UI 数秒） -->
             <ListBox x:Name="HistoryList"
                      BorderThickness="0"
                      Background="Transparent"

@@ -93,6 +93,21 @@ public partial class OverlayWindow : Window
         _hiding = false;
         _closeTimer.Stop();
 
+        var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)cursor.X, (int)cursor.Y));
+        var wa = screen.WorkingArea;
+        // 全物理像素坐标系：cursor/WorkingArea 是物理像素，窗口实际尺寸按 DPI 换算成物理像素，
+        // 用 SetWindowPos 直接定位，绕开 WPF Left/Top 的逻辑单位转换（不同 DPI/分辨率下精确）。
+        // PMv2 下窗口此刻可能仍停在另一块屏上，VisualTreeHelper.GetDpi 返回的是旧屏缩放——
+        // 必须取鼠标所在目标屏的有效 DPI，否则混合 DPI 多屏下物理尺寸算错、边缘校正失效导致跨屏。
+        double dpx, dpy;
+        if (TargetScreenDpi(cursor) is { } td) { dpx = td.ScaleX; dpy = td.ScaleY; }
+        else { var fd = VisualTreeHelper.GetDpi(this); dpx = fd.DpiScaleX; dpy = fd.DpiScaleY; }
+
+        // 显示前先按目标屏 DPI 反算逻辑坐标：显式 Left/Top 让 WPF 跳过默认定位，
+        // 窗口首帧即在鼠标处出现，不会先闪现于上次位置（可能在另一块屏）再跳走
+        Left = cursor.X / dpx;
+        Top = cursor.Y / dpy;
+
         Show();
         _mouseCatcher.Start(new WindowInteropHelper(this).Handle);
 
@@ -101,39 +116,85 @@ public partial class OverlayWindow : Window
         HistoryList.ItemsSource = items;
         HistoryList.SelectedIndex = items.Count > 0 ? 0 : -1;
         SearchBox.Text = "";
-        FilterAll.IsChecked = true;
-        UpdateLayout();
-        // 传入的 items 未按来源筛选过滤；且收起再呼出时 SearchBox/FilterAll 可能已是目标值、
-        // 事件不触发 Reload——这里强制按当前类型+来源筛选重新查询，否则图标显示筛选但列表是全部
-        Reload();
 
-        var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)cursor.X, (int)cursor.Y));
-        var wa = screen.WorkingArea;
-        // 全物理像素坐标系：cursor/WorkingArea 是物理像素，窗口实际尺寸按当前 DPI 换算成物理像素，
-        // 用 SetWindowPos 直接定位，绕开 WPF Left/Top 的逻辑单位转换（不同 DPI/分辨率下精确）
-        var dpi = VisualTreeHelper.GetDpi(this);
-        // 悬浮列表最大高度：手动设置值优先，否则按工作区高度 70% 自动适配；下限 240 逻辑像素。
-        // 在 UpdateLayout 前设置，SizeToContent 一次布局即得最终高度（不触发二次测量）。
+        // 悬浮列表最大高度：手动设置值优先，否则按工作区高度 70% 自动适配；
+        // 下限 240 逻辑像素，上限同样保底防止极小工作区下 Clamp 区间倒挂抛异常
         var maxH = _settings.OverlayMaxHeight > 0
             ? _settings.OverlayMaxHeight
-            : wa.Height * 0.7 / dpi.DpiScaleY;
-        MaxHeight = Math.Clamp(maxH, 240, wa.Height / dpi.DpiScaleY);
-        double winW = ActualWidth * dpi.DpiScaleX;
-        double winH = ActualHeight * dpi.DpiScaleY;
-        // 窗口左上角对齐鼠标位置；超出屏幕边缘时向回校正
-        double x = cursor.X, y = cursor.Y;
-        if (x + winW > wa.Right)
-            x = Math.Max(wa.Left, cursor.X - winW);
-        if (y + winH > wa.Bottom)
-            y = Math.Max(wa.Top, cursor.Y - winH);
-        NativeMethods.SetWindowPos(new WindowInteropHelper(this).Handle, IntPtr.Zero,
-            (int)x, (int)y, 0, 0, NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
-        Left = x / dpi.DpiScaleX;
-        Top = y / dpi.DpiScaleY;
+            : wa.Height * 0.7 / dpy;
+        MaxHeight = Math.Clamp(maxH, 240, Math.Max(240, wa.Height / dpy));
+
+        // 传入的 items 未按来源筛选过滤；且收起再呼出时 SearchBox/FilterAll 可能已是目标值、
+        // 事件不触发 Reload——这里强制按当前类型+来源筛选重新查询，否则图标显示筛选但列表是全部。
+        // 必须在测量前完成筛选并布局，ActualWidth/ActualHeight 才反映最终内容。
+        FilterAll.IsChecked = true;
+        Reload();
+        UpdateLayout();
+
+        // 测量+钳制+定位：窗口逻辑尺寸（DIU）与所在屏无关（WPF 内容按 DIU 排版），
+        // 乘目标屏 DPI 即得目标屏物理尺寸；左上角对齐鼠标，超出当前屏工作区边缘时向回
+        // 校正（贴边或翻转），保证整窗不出该屏——多显示器不跨屏。
+        (double X, double Y) Position()
+        {
+            double winW = ActualWidth * dpx;
+            double winH = ActualHeight * dpy;
+            double x = cursor.X, y = cursor.Y;
+            if (x + winW > wa.Right)
+                x = Math.Max(wa.Left, cursor.X - winW);
+            if (y + winH > wa.Bottom)
+                y = Math.Max(wa.Top, cursor.Y - winH);
+            // 仅用逻辑属性定位：与显示前预置的 Left/Top 同源。不要混用 SetWindowPos——
+            // 显示前预置的属性值会被 WPF 延迟到 Loaded 时点应用，把原生移动拽回光标处
+            Left = x / dpx;
+            Top = y / dpy;
+            return (x, y);
+        }
+
+        Position();
 
         Activate();
         Keyboard.Focus(SearchBox);
         AnimateIn();
+
+        // 定位收敛监视：列表项异步实现期间窗口高度分阶段增长，一次性复核会跑在
+        // 高度到位之前而空转。这里周期性按最新尺寸重算贴边/翻转，直到高度与结果
+        // 连续两轮稳定（或超时 ~3s）才停止；窗口隐藏即提前退出。
+        var settle = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+        int ticks = 0;
+        double prevHeight = -1, prevX = -1, prevY = -1;
+        settle.Tick += (_, _) =>
+        {
+            ticks++;
+            if (!IsVisible || ticks > 33)
+            {
+                settle.Stop();
+                return;
+            }
+            UpdateLayout();
+            var (cx, cy) = Position();
+            double h = ActualHeight;
+            if (ticks >= 2 && h == prevHeight && cx == prevX && cy == prevY)
+                settle.Stop();
+            prevHeight = h;
+            prevX = cx;
+            prevY = cy;
+        };
+        settle.Start();
+    }
+
+    /// <summary>
+    /// 取物理坐标点所在显示器的有效 DPI 缩放。多显示器混合 DPI 时与窗口当前所在屏无关，
+    /// 定位换算必须用它；获取失败返回 null（调用方回退窗口当前 DPI）。
+    /// </summary>
+    private static (double ScaleX, double ScaleY)? TargetScreenDpi(System.Windows.Point physicalPt)
+    {
+        var pt = new NativeMethods.POINT { X = (int)physicalPt.X, Y = (int)physicalPt.Y };
+        var hMon = NativeMethods.MonitorFromPoint(pt, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        if (hMon == IntPtr.Zero)
+            return null;
+        if (NativeMethods.GetDpiForMonitor(hMon, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY) != 0)
+            return null;
+        return (dpiX / 96.0, dpiY / 96.0);
     }
 
     /// <summary>供外部（App 热键）请求关闭：展开动画倒放后隐藏。</summary>

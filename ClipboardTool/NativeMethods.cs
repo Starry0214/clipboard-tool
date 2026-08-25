@@ -36,6 +36,16 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     internal static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    // ---- 显示器 DPI（多显示器：目标屏缩放可能与窗口当前所在屏不同） ----
+    [DllImport("user32.dll")]
+    internal static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    internal static extern int GetDpiForMonitor(IntPtr hMonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    internal const uint MONITOR_DEFAULTTONEAREST = 2;
+    internal const int MDT_EFFECTIVE_DPI = 0;
+
     // ---- OLE 初始化（后台线程使用剪贴板前必须调用） ----
     [DllImport("ole32.dll")]
     internal static extern int OleInitialize(IntPtr pvReserved);
