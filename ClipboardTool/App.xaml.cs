@@ -88,6 +88,7 @@ public partial class App : Application
 
         _sync = new SyncService(_store, _monitor, _settings, DataDir);
         _sync.RepairMissingThumbs(); // 修复历史缩略图缺失（JPEG 伪 png 旧版解码失败遗留）
+        _sync.RepairFileImages(); // 历史误归"文件"的图片改判图片并补缩略图（本机 FileDrop 复制遗留）
         if (_settings.SyncEnabled)
             _ = _sync.StartAsync();
 

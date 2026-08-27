@@ -518,14 +518,9 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    /// <summary>按扩展名判断是否为图片（手机端分享/复制图片常以 clip_file 携带 .jpg/.png 等）。</summary>
-    private static bool IsImageName(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-            return false;
-        var ext = Path.GetExtension(name).ToLowerInvariant();
-        return ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".bmp" or ".webp" or ".tiff" or ".tif";
-    }
+    /// <summary>按扩展名判断是否为图片（手机端分享/复制图片常以 clip_file 携带 .jpg/.png 等）。
+    /// 与本机捕获共用 ClipboardMonitor.IsImageExt 单一判断源。</summary>
+    private static bool IsImageName(string? name) => ClipboardMonitor.IsImageExt(name);
 
     private static string SanitizeName(string name)
     {
@@ -588,6 +583,36 @@ public sealed class SyncService : IDisposable
                 // 单个条目修复失败不影响其他
             }
         }
+    }
+
+    /// <summary>启动自愈：历史被误归"文件"的图片条目（本机复制图片文件时剪贴板只有 FileDrop
+    /// 没有位图——资源管理器/微信/新点E消息场景，1.4.12 前落文件分支且无缩略图）。
+    /// 源文件仍存在→读原始字节按图片重入库（副本存 images/原名 + 生成缩略图）；
+    /// 文件已删或解码失败（假图/加密媒体）→保留文件分类不动。绝不修改/删除数据目录外的源文件。</summary>
+    public void RepairFileImages()
+    {
+        var fixedCount = 0;
+        foreach (var (id, content) in _store.GetFileImageEntries())
+        {
+            try
+            {
+                if (!File.Exists(content)) continue;
+                var bytes = ReadAllBytes(content);
+                var src = ClipboardMonitor.DecodePng(bytes);
+                var opaque = ClipboardMonitor.FixUntrustedAlpha(src);
+                var thumb = ClipboardMonitor.EncodePng(ClipboardMonitor.MakeThumb(opaque, 200));
+                var saved = _store.SaveImageFileAs(Path.GetFileName(content), bytes);
+                _store.ReclassifyAsImage(id, saved, thumb);
+                fixedCount++;
+                Log.Info($"历史文件条目改判图片: {Path.GetFileName(content)}");
+            }
+            catch (Exception)
+            {
+                // 单个失败（非真实图片/读取异常）保持文件条目，不影响其他
+            }
+        }
+        if (fixedCount > 0)
+            Log.Info($"启动自愈完成：{fixedCount} 条图片文件已归入图片并补缩略图");
     }
 
     public void Dispose()

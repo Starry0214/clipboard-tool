@@ -93,9 +93,18 @@ public sealed class ClipboardMonitor
     {
         var data = System.Windows.Clipboard.GetDataObject();
 
-        // 图片优先：资源管理器复制图片时剪贴板同时含 Bitmap 与 FileDrop，按图片保存并保留原名
+        string[]? dropFiles = data.GetDataPresent(DataFormats.FileDrop)
+            ? data.GetData(DataFormats.FileDrop) as string[]
+            : null;
+
+        // 图片优先：资源管理器复制图片时剪贴板同时含 Bitmap 与 FileDrop，按图片保存并保留原名。
+        // FileDrop 指向真实图片文件时优先读原始文件字节入库（保原画质、哈希与文件一致，
+        // 且微信等来源应用连发多次剪贴板更新时都命中同一哈希，不再产生 file+image 重复条目）
         if (data.GetDataPresent(DataFormats.Bitmap))
         {
+            if (dropFiles is { Length: 1 } && IsImageExt(dropFiles[0]) && File.Exists(dropFiles[0])
+                && TryCaptureImageFile(dropFiles[0]))
+                return;
             if (data.GetData(DataFormats.Bitmap) is BitmapSource bmp && bmp.PixelWidth > 0)
             {
                 // 剪贴板 32bpp DIB 位图的 alpha 通道常不可信（来源复制时 alpha 全 0 但 RGB 有效），
@@ -106,8 +115,7 @@ public sealed class ClipboardMonitor
                 var thumb = EncodePng(MakeThumb(bmp, 200));
                 Log.Info($"捕获图片 {bmp.PixelWidth}x{bmp.PixelHeight}，PNG {png.Length / 1024}KB");
                 // 资源管理器复制图片时剪贴板同时含 FileDrop（真实文件名）与 Bitmap，优先用原名
-                var path = data.GetDataPresent(DataFormats.FileDrop)
-                    && data.GetData(DataFormats.FileDrop) is string[] dropFiles && dropFiles.Length > 0
+                var path = dropFiles is { Length: > 0 }
                     ? SaveImageWithName(dropFiles[0], png)
                     : _store.SaveImageFile(png);
                 var entry = new Entry
@@ -125,16 +133,22 @@ public sealed class ClipboardMonitor
                 {
                     try { File.Delete(path); } catch (IOException) { }
                 }
+                return;
             }
-            return;
+            // 位图声明了但渲染失败（云占位等）→ 继续尝试 FileDrop/文本
         }
 
         // 文件优先于文本：WPS 等复制文件时剪贴板同时含文件名文本与 FileDrop，
         // 文本优先会把文件误存成文本条目（2026-08-20 实测 WPS 复制 docx 只存了文件名）
-        if (data.GetDataPresent(DataFormats.FileDrop))
+        if (dropFiles is { Length: > 0 })
         {
-            if (data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
             {
+                // 图片文件化复制（资源管理器/微信/新点E消息复制图片文件时剪贴板常只有 FileDrop 没有位图）：
+                // 单文件且是图片扩展名 → 读原文件按图片入库并生成缩略图，避免误归"文件"分类、列表无预览
+                if (dropFiles.Length == 1 && IsImageExt(dropFiles[0])
+                    && File.Exists(dropFiles[0]) && TryCaptureImageFile(dropFiles[0]))
+                    return;
+                var files = dropFiles;
                 var entry = new Entry { Type = "file", Content = files[0], CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
                 if (_store.Add(entry))
                 {
@@ -198,6 +212,12 @@ public sealed class ClipboardMonitor
         if (_retryPath is null)
             return;
         var path = _retryPath;
+        // 重试时补判图片文件（OneDrive 占位落地后可能是图片）：能按图片入库就按图片
+        if (IsImageExt(path) && File.Exists(path) && TryCaptureImageFile(path))
+        {
+            _retryPath = null;
+            return;
+        }
         var entry = new Entry { Type = "file", Content = path, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
         if (_store.Add(entry))
         {
@@ -227,6 +247,65 @@ public sealed class ClipboardMonitor
     /// <summary>按原始文件名保存图片（资源管理器复制图片时剪贴板同时含 FileDrop，用它拿真实文件名）。</summary>
     private string SaveImageWithName(string originalPath, byte[] png)
         => _store.SaveImageFileAs(Path.GetFileName(originalPath), png);
+
+    /// <summary>按扩展名判断是否图片文件（本机捕获与同步接收共用同一判断，2026-08-27 起）。</summary>
+    internal static bool IsImageExt(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return false;
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        return ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".bmp" or ".webp" or ".tiff" or ".tif";
+    }
+
+    /// <summary>把复制的图片文件按 image 条目入库：读原始文件字节（保留原格式画质）生成缩略图，
+    /// 副本按原名存 images 目录（微信/EpointMsg 临时文件之后会被来源应用清理，必须存副本）。
+    /// 返回 false = 文件不可读或解码失败（假图/加密媒体），调用方回落"文件"条目。</summary>
+    private bool TryCaptureImageFile(string path)
+    {
+        byte[] bytes;
+        try
+        {
+            // FileShare.ReadWrite：文件可能被来源应用（WPS/图片查看器）占用打开
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var ms = new MemoryStream();
+            fs.CopyTo(ms);
+            bytes = ms.ToArray();
+        }
+        catch (Exception)
+        {
+            return false; // 不可读（被独占/OneDrive 未落地）：回落文件分支走占用重试
+        }
+        try
+        {
+            var src = DecodePng(bytes); // 按文件头自动识别格式
+            var opaque = FixUntrustedAlpha(src);
+            var thumb = EncodePng(MakeThumb(opaque, 200));
+            var saved = _store.SaveImageFileAs(Path.GetFileName(path), bytes);
+            var entry = new Entry
+            {
+                Type = "image",
+                Content = saved,
+                Image = bytes, // 仅用于内容哈希去重，不入库
+                Thumb = thumb,
+                CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            };
+            if (_store.Add(entry))
+            {
+                EntryCaptured?.Invoke(entry);
+                Log.Info($"捕获图片(文件) {Path.GetFileName(path)} {src.PixelWidth}x{src.PixelHeight}");
+            }
+            else
+            {
+                try { File.Delete(saved); } catch (IOException) { }
+                Log.Info($"捕获图片(文件)已存在（去重移顶）: {Path.GetFileName(path)}");
+            }
+            return true;
+        }
+        catch (Exception)
+        {
+            return false; // 扩展名是图片但字节解码失败 → 按文件入库
+        }
+    }
 
     /// <summary>等比缩放到最长边不超过 max，超过才缩放。</summary>
     internal static BitmapSource MakeThumb(BitmapSource src, double max)

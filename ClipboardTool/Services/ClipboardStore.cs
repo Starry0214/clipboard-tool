@@ -288,6 +288,35 @@ public sealed class ClipboardStore : IDisposable
         return list;
     }
 
+    /// <summary>查询图片扩展名的文件条目（历史误分类自愈用）：返回 (id, content 源路径)。
+    /// 1.4.12 前本机复制图片文件（资源管理器/微信/EpointMsg 只带 FileDrop 无位图）会误归 file。</summary>
+    public List<(long Id, string Content)> GetFileImageEntries()
+    {
+        var list = new List<(long, string)>();
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT id, content FROM entries WHERE type = 'file'";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var content = reader.GetString(1);
+            if (ClipboardMonitor.IsImageExt(content))
+                list.Add((reader.GetInt64(0), content));
+        }
+        return list;
+    }
+
+    /// <summary>文件条目改判图片（历史自愈）：类型与 Content（images 副本路径）、缩略图一起更新；
+    /// hash 不动——两者同为文件字节哈希，跨端删除/置顶不受影响。</summary>
+    public void ReclassifyAsImage(long id, string content, byte[] thumb)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "UPDATE entries SET type = 'image', content = $content, thumb = $thumb WHERE id = $id";
+        cmd.Parameters.AddWithValue("$content", content);
+        cmd.Parameters.AddWithValue("$thumb", thumb);
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
     /// <summary>更新条目缩略图（启动自愈补生成）。</summary>
     public void UpdateThumb(long id, byte[] thumb)
     {
