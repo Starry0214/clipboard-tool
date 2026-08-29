@@ -9,6 +9,10 @@ public partial class App : Application
 {
     private const string MutexName = "ClipboardTool_SingleInstance";
 
+    // 系统剪贴板历史（Win+V 系统面板）开关注册表：覆盖 Win+V 期间临时关闭，退出/改绑时恢复
+    private const string ClipboardHistoryRegPath = @"Software\Microsoft\Clipboard";
+    private const string EnableClipboardHistoryValue = "EnableClipboardHistory";
+
     private readonly Mutex _mutex = new(true, MutexName);
     private ClipboardStore _store = null!;
     private Settings _settings = null!;
@@ -21,6 +25,8 @@ public partial class App : Application
     private MainWindow? _main;
     private HelpWindow? _help;
     private SyncService? _sync;
+    private bool _clipHistorySaved;
+    private object? _clipHistoryOriginal;
 
     /// <summary>数据目录（%LocalAppData%\ClipboardTool），与程序分离，更新程序不丢数据。</summary>
     public string DataDir { get; private set; } = "";
@@ -279,6 +285,7 @@ public partial class App : Application
             // Win+V 覆盖模式：低级钩子拦截，系统剪贴板历史被接管
             _hotkeys.Unregister();
             _keyboardHook.Configure(NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT, 0x56);
+            DisableSystemClipboardHistory(true); // 接管 Win+V：盖子系统剪贴板历史面板
             return;
         }
 
@@ -289,10 +296,12 @@ public partial class App : Application
             // Win 组合键（如 Win+V）被系统硬绑定，RegisterHotKey 会失败 → 用低级钩子直接拦截
             _hotkeys.Unregister();
             _keyboardHook.Configure(mods, vk);
+            DisableSystemClipboardHistory(mods == NativeMethods.MOD_WIN && vk == NativeMethods.VK_V); // 仅 Win+V 需盖系统面板
             return;
         }
 
         _keyboardHook.Configure(0, 0);
+        DisableSystemClipboardHistory(false); // 普通热键：确保系统剪贴板历史恢复原状
         try
         {
             _hotkeys.Register(_messageWindow, mods, vk);
@@ -302,6 +311,41 @@ public partial class App : Application
             Log.Error($"全局热键注册失败: {ex.Message}");
             MessageBox.Show($"全局热键注册失败：{ex.Message}\n请在设置中更换热键。", "剪贴板助手",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>Win+V 覆盖模式期间临时关闭系统剪贴板历史（HKCU\Software\Microsoft\Clipboard\EnableClipboardHistory=0）。
+    /// 即使低级钩子偶发漏拦，系统面板也无法弹出；退出/改绑其他热键时恢复原值。</summary>
+    private void DisableSystemClipboardHistory(bool disable)
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(ClipboardHistoryRegPath);
+            if (key is null)
+                return;
+            if (disable)
+            {
+                if (!_clipHistorySaved)
+                {
+                    _clipHistoryOriginal = key.GetValue(EnableClipboardHistoryValue, null);
+                    _clipHistorySaved = true;
+                }
+                key.SetValue(EnableClipboardHistoryValue, 0, Microsoft.Win32.RegistryValueKind.DWord);
+                Log.Info("系统剪贴板历史已临时关闭（Win+V 覆盖模式）");
+            }
+            else if (_clipHistorySaved)
+            {
+                if (_clipHistoryOriginal is int orig)
+                    key.SetValue(EnableClipboardHistoryValue, orig, Microsoft.Win32.RegistryValueKind.DWord);
+                else
+                    key.DeleteValue(EnableClipboardHistoryValue, false);
+                _clipHistorySaved = false;
+                Log.Info("系统剪贴板历史开关已恢复");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("操作系统剪贴板历史注册表失败", ex);
         }
     }
 
@@ -398,6 +442,7 @@ public partial class App : Application
         _monitor?.Stop();
         _hotkeys?.Unregister();
         _keyboardHook?.Dispose();
+        DisableSystemClipboardHistory(false); // 退出时恢复系统剪贴板历史开关
         _sync?.Dispose();
         _store?.Dispose();
         base.OnExit(e);
