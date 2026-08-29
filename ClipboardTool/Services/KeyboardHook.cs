@@ -19,7 +19,7 @@ public sealed class KeyboardHook : IDisposable
     private const int VK_RWIN = 0x5C;
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;
-    private const int VK_F24 = 0x87; // 幽灵键：无系统动作/IME 不响应，用于消耗 Win 按下防开始菜单
+    private const int VK_F13 = 0x7C; // 幽灵键：无系统动作/IME 不响应，标准扫描码 0x64，用于消耗 Win 按下防开始菜单（不用 F24——部分 OEM 键盘保留给显示类功能，注入它偶发触发系统手势灰屏）
     private const int VK_SHIFT = 0x10;
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -68,7 +68,7 @@ public sealed class KeyboardHook : IDisposable
 
             // 重要：Win 键的按下/松开必须原样放行，绝不能吞（吞掉 Win 松开=系统认为 Win 永远按下，
             // 之后所有按键都会变成 Win 组合键——卡 Win 键回归）。Win+V 被消耗后防弹开始菜单，
-            // 靠下方注入一次的 F24 幽灵键（Win+F24 无任何默认动作）让系统认为 Win 已用于组合键。
+            // 靠下方注入一次的 F13 幽灵键（Win+F13 无任何默认动作）让系统认为 Win 已用于组合键。
             var isDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             var isUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if (vkCode == _vk && (isDown || isUp))
@@ -85,10 +85,10 @@ public sealed class KeyboardHook : IDisposable
                     {
                         _chordKeyDown = true;
                         HotkeyPressed?.Invoke();
-                        // 注入一次 F24 幽灵键按下/松开：让系统认为这是组合键（Win+F24 无任何默认动作），
-                        // 避免 Win 松开时被判定为单独按下而弹出开始菜单。绝不用 Shift——会切输入法中英文/触发粘滞键
-                        keybd_event(VK_F24, 0, 0, UIntPtr.Zero);
-                        keybd_event(VK_F24, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                        // 注入一次 F13 幽灵键按下/松开：让系统认为这是组合键（Win+F13 无任何默认动作），
+                        // 避免 Win 松开时被判定为单独按下而弹出开始菜单；F24 曾有带入灰色系统手势的嫌疑故弃用
+                        keybd_event(VK_F13, 0, 0, UIntPtr.Zero);
+                        keybd_event(VK_F13, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
                     }
                     // 长按自动重复的按下：只吞掉不触发（防止悬浮窗反复开/关）
                     return (IntPtr)1;

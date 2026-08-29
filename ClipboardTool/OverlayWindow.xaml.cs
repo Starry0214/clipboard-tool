@@ -205,26 +205,19 @@ public partial class OverlayWindow : Window
     private void AnimateIn()
     {
         _anim?.Stop(this);
-        Opacity = 1;
-        var w = ActualWidth;
-        var h = ActualHeight;
-        _clip.Rect = new Rect(0, 0, 2, 2);
+        _clip.Rect = new Rect(0, 0, ActualWidth, ActualHeight);
+        Opacity = 0;
 
         var sb = new Storyboard();
-        // 阶段1（220ms）：一条线向右滑出成顶线；阶段2（480ms）：向下扩张到全界面
-        var rectAnim = new RectAnimationUsingKeyFrames { Duration = TimeSpan.FromMilliseconds(480) };
-        rectAnim.KeyFrames.Add(new LinearRectKeyFrame(new Rect(0, 0, 2, 2), KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        rectAnim.KeyFrames.Add(new LinearRectKeyFrame(new Rect(0, 0, Math.Max(w, 2), 2), KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(220))));
-        rectAnim.KeyFrames.Add(new EasingRectKeyFrame(new Rect(0, 0, Math.Max(w, 2), Math.Max(h, 2)),
-            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(480)))
+        // 淡入：不用窗口级 Clip 逐帧裁剪动画——分层窗口（AllowsTransparency）逐帧重绘
+        // 在 HAGS 开启 + 远程虚拟显卡（ToDesk/向日葵 IDD）环境下会触发整体屏幕黑闪。
+        // 透明度动画走窗口 alpha 通道（每帧仅一次属性更新），不产生整窗重绘。
+        var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-        });
-        Storyboard.SetTargetProperty(rectAnim, new PropertyPath("(UIElement.Clip).(RectangleGeometry.Rect)"));
-        sb.Children.Add(rectAnim);
-
-        // 动画完成后强制 Clip 恢复全尺寸（防御动画期间窗口尺寸变化导致的裁剪）
-        sb.Completed += (_, _) => _clip.Rect = new Rect(0, 0, ActualWidth, ActualHeight);
+        };
+        Storyboard.SetTargetProperty(fade, new PropertyPath("Opacity"));
+        sb.Children.Add(fade);
 
         _anim = sb;
         sb.Begin(this);
@@ -237,21 +230,13 @@ public partial class OverlayWindow : Window
             return;
         _hiding = true;
         _anim?.Stop(this);
-        var w = ActualWidth;
-        var h = ActualHeight;
+        _clip.Rect = new Rect(0, 0, ActualWidth, ActualHeight);
 
         var sb = new Storyboard();
-        // 倒放：全界面向上收缩成顶线（220ms），再向左缩回小线（400ms）
-        var rectAnim = new RectAnimationUsingKeyFrames { Duration = TimeSpan.FromMilliseconds(400) };
-        rectAnim.KeyFrames.Add(new LinearRectKeyFrame(new Rect(0, 0, Math.Max(w, 2), Math.Max(h, 2)), KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        rectAnim.KeyFrames.Add(new LinearRectKeyFrame(new Rect(0, 0, Math.Max(w, 2), 2), KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(220))));
-        rectAnim.KeyFrames.Add(new EasingRectKeyFrame(new Rect(0, 0, 2, 2),
-            KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(400)))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
-        });
-        Storyboard.SetTargetProperty(rectAnim, new PropertyPath("(UIElement.Clip).(RectangleGeometry.Rect)"));
-        sb.Children.Add(rectAnim);
+        // 淡出：同 AnimateIn 理由，不用 Clip 收缩动画（避免分层窗口逐帧重绘的黑闪）
+        var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(140));
+        Storyboard.SetTargetProperty(fade, new PropertyPath("Opacity"));
+        sb.Children.Add(fade);
 
         sb.Completed += (_, _) =>
         {
