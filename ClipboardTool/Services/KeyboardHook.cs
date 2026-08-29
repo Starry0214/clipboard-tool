@@ -29,8 +29,6 @@ public sealed class KeyboardHook : IDisposable
     private uint _vk;
     // 组合键按下后尚未松开（自动重复的按下只吞掉不触发，防止长按导致悬浮窗闪开/闪关）
     private bool _chordKeyDown;
-    // 组合键被吞后，随后的 Win 松开也要吞掉（防系统看到裸 Win 松开弹开始菜单/判定组合键）
-    private bool _winConsumed;
 
     public event Action? HotkeyPressed;
 
@@ -49,7 +47,6 @@ public sealed class KeyboardHook : IDisposable
         _mods = mods;
         _vk = vk;
         _chordKeyDown = false;
-        _winConsumed = false;
     }
 
     public void Stop()
@@ -68,15 +65,9 @@ public sealed class KeyboardHook : IDisposable
             var msg = (int)wParam;
             var vkCode = Marshal.ReadInt32(lParam);
 
-            // 组合键已吞掉后，把随后的 Win 松开也吞掉：系统永远不会看到“裸 Win 松开”，
-            // 不会弹开始菜单，也不会把 Win+V 的任何残腿判定为完整组合键
-            if ((msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                && (vkCode == VK_LWIN || vkCode == VK_RWIN) && _winConsumed)
-            {
-                _winConsumed = false;
-                return (IntPtr)1;
-            }
-
+            // 重要：Win 键的按下/松开必须原样放行，绝不能吞（吞掉 Win 松开=系统认为 Win 永远按下，
+            // 之后所有按键都会变成 Win 组合键——卡 Win 键回归）。Win+V 被消耗后防弹开始菜单，
+            // 靠下方注入一次的 Shift（Win+Shift 无默认动作）让系统认为 Win 已用于组合键。
             var isDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             var isUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if (vkCode == _vk && (isDown || isUp))
@@ -85,7 +76,7 @@ public sealed class KeyboardHook : IDisposable
                 {
                     _chordKeyDown = false;
                     if (ModsMatch())
-                        return (IntPtr)1; // 组合键抬起也吞掉（防系统按松开事件触发 Win+V）
+                        return (IntPtr)1; // Win 仍按住时的组合键抬起也吞掉
                 }
                 else if (ModsMatch())
                 {
@@ -94,10 +85,9 @@ public sealed class KeyboardHook : IDisposable
                         _chordKeyDown = true;
                         HotkeyPressed?.Invoke();
                         // 注入一次 Shift 按下/松开：让系统认为这是组合键（Win+Shift 无默认动作），
-                        // 兜底避免 Win 松开时被判定为单独按下而弹出开始菜单
+                        // 避免 Win 松开时被判定为单独按下而弹出开始菜单
                         keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
                         keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-                        _winConsumed = true;
                     }
                     // 长按自动重复的按下：只吞掉不触发（防止悬浮窗反复开/关）
                     return (IntPtr)1;
