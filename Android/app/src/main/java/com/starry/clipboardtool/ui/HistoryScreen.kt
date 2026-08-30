@@ -177,17 +177,40 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
             }
             Spacer(Modifier.height(8.dp))
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                val grouped = entries.groupBy { groupLabel(it.createdAt) }
-                grouped.forEach { (label, list) ->
-                    item(key = "h_$label") {
-                        Text(label, style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+                // 分组顺序修复：groupBy 按 entries 首次出现建 key，置顶旧条目排第一会先建其
+                // 「昨天」key，把「今天」header 压到下面。非置顶条目按组内最新时间倒序，
+                // 置顶条目独立成组恒居首（header「📌 置顶」），与普通分组共用同一渲染路径，
+                // 保留多选勾选与长按菜单能力。
+                val pinnedItems = entries.filter { it.pinned }
+                val grouped = (
+                    if (pinnedItems.isNotEmpty())
+                        listOf("📌 置顶" to pinnedItems.map { it to true })
+                    else emptyList()
+                ) + entries.filter { !it.pinned }
+                    .groupBy { groupLabel(it.createdAt) }
+                    .entries
+                    .sortedByDescending { (_, list) -> list.maxOf { it.createdAt } }
+                    .map { (label, list) -> label to list.map { it to false } }
+                grouped.forEach { (label, pairList) ->
+                    item(key = "h_${label}") {
+                        if (label.startsWith("📌")) {
+                            Row(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("U0001F4CC", style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(end = 4.dp))
+                                Text("置顶", style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary)
+                            }
+                        } else {
+                            Text(label, style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+                        }
                     }
-                    items(list, key = { it.id }) { entry ->
+                    items(pairList, key = { (e, isPin) -> if (isPin) "pin_${e.id}" else e.id.toString() }) { (entry, isPin) ->
                         if (selecting) {
                             val checked = entry.id in selectedIds
-                            EntryCard(entry,
+                            EntryCard(entry, pinFlag = isPin,
                                 trailing = {
                                     Box(
                                         Modifier.size(22.dp)
@@ -206,7 +229,7 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                                 onLongClick = { toggle(entry.id) })
                         } else {
                             Box {
-                                EntryCard(entry, onClick = {
+                                EntryCard(entry, pinFlag = isPin, onClick = {
                                     ClipboardEvents.writeClip(context, entry, AppState.store)
                                     scope.launch { snackbar.showSnackbar("已写入剪贴板") }
                                 }, onLongClick = {
@@ -283,11 +306,12 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
     }
 }
 
-/** 卡片式条目：圆角 surface 容器 + 彩色来源徽章 + 相对时间。 */
+/** 卡片式条目：圆角 surface 容器 + 彩色来源徽章 + 📌 置顶徽章 + 相对时间。 */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun EntryCard(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit,
-                      trailing: (@Composable () -> Unit)? = null) {
+                      trailing: (@Composable () -> Unit)? = null,
+                      pinFlag: Boolean = false) {
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
         shape = RoundedCornerShape(14.dp),
@@ -329,13 +353,32 @@ private fun EntryCard(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SourceBadge(entry.source)
+                    if (pinFlag) {
+                        Spacer(Modifier.width(8.dp))
+                        PinBadge()
+                    }
                     Spacer(Modifier.width(8.dp))
-                    Text(relativeTime(entry.createdAt),
+                    Text(if (pinFlag) groupLabel(entry.createdAt) else relativeTime(entry.createdAt),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.labelSmall)
                 }
             }
             trailing?.invoke()
+        }
+    }
+}
+
+/** 置顶徽章：淡主色底 + 📌 图标 + 文字。 */
+@Composable
+private fun PinBadge() {
+    Surface(shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.primaryContainer) {
+        Row(modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("U0001F4CC ", color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            Text("置顶", color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }
