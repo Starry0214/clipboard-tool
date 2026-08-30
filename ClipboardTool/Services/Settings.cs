@@ -31,6 +31,10 @@ public sealed class Settings
     /// <summary>已处理的同步消息最大 seq（持久化去重：重启后回放跳过已处理消息）。</summary>
     public long SyncLastSeq { get; set; }
 
+    /// <summary>同步待补发标记消息队列（WS 断线时 clear/delete/pin 先入队、连接恢复后自动补发；持久化防重启丢失）。
+    /// 元素为 SyncClient.SendRawAsync 的原始 JSON（type+payload 完整消息）。</summary>
+    public List<string> PendingSync { get; set; } = new();
+
     private string _path = "";
 
     public static Settings Load(string dataDir)
@@ -42,6 +46,7 @@ public sealed class Settings
             if (File.Exists(path))
             {
                 s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) ?? s;
+                s.PendingSync ??= new List<string>(); // 旧配置无此字段
                 // 兼容旧配置：热键已是 Win+V 时视为启用 Win+V 覆盖
                 if (!s.UseWinV && string.Equals(s.HotkeyText, "Win+V", StringComparison.OrdinalIgnoreCase))
                     s.UseWinV = true;

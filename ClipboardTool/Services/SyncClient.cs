@@ -274,6 +274,9 @@ public sealed class SyncClient : IDisposable
         return await SendAsync(JsonSerializer.Serialize(new { type = "clear", payload = new { } }));
     }
 
+    /// <summary>发送任意原始 JSON 消息（待补发队列 Flush 用，与 Send*Async 同 WS 通道）。</summary>
+    public Task<bool> SendRawAsync(string json) => SendAsync(json);
+
     private async Task<bool> SendAsync(string json)
     {
         var ws = _ws;

@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace ClipboardTool;
 
@@ -23,6 +25,13 @@ public sealed class SyncService : IDisposable
     /// <summary>WS 断开期间 HTTP 增量轮询兜底（境外中继对长连接不稳，轮询保证消息不丢）。</summary>
     private System.Threading.Timer? _pollTimer;
     private const int PollIntervalMs = 30_000;
+    /// <summary>待补发标记消息队列（clear/delete/pin 均幂等可重发）：WS 断线时先入队，连接恢复后自动补发；持久化防重启丢失。</summary>
+    private readonly ConcurrentQueue<string> _pendingOut = new();
+    /// <summary>补发串行锁：防并发 flush 双发。</summary>
+    private readonly SemaphoreSlim _flushLock = new(1, 1);
+    /// <summary>持久化队列写锁：Enqueue（调用线程）与 Flush（后台）并发写 settings 时串行化。</summary>
+    private readonly object _saveLock = new();
+    private bool _pendingLoaded;
 
     public SyncService(ClipboardStore store, ClipboardMonitor monitor, Settings settings, string dataDir)
     {
@@ -120,6 +129,8 @@ public sealed class SyncService : IDisposable
         }
         _client = null;
         _settings.SyncToken = "";
+        // 清空待补发队列：消息属于旧账号，不能串发到新账号
+        ClearPending();
         _settings.Save();
         SetStatus("未登录");
     }
@@ -137,6 +148,7 @@ public sealed class SyncService : IDisposable
         _client.MessageReceived += OnRemoteMessage;
         _client.Reconnected += OnReconnected;
         _monitor.EntryCaptured += OnLocalCaptured;
+        LoadPending(); // 载入上次断线/退出遗留的待补发消息
         // WS 断开期间 HTTP 增量轮询兜底：境外 TCP 中继对长连接不稳定，WS 可能长时间连不上，
         // 轮询保证消息不因 WS 断线而丢失（WS 恢复后实时推送接管，轮询自动跳过）
         _pollTimer?.Dispose();
@@ -320,6 +332,8 @@ public sealed class SyncService : IDisposable
                     _settings.Save();
                 }
                 Log.Info($"同步补拉完成: 处理 {history.Count} 条, lastSeq={maxSeq}");
+                // 连接已恢复：补发断线期间入队的 clear/delete/pin 标记消息
+                await FlushPendingAsync();
             }
             catch (Exception ex)
             {
@@ -356,21 +370,14 @@ public sealed class SyncService : IDisposable
     /// </summary>
     public void DeleteEntry(Entry entry, bool fully)
     {
-        if (fully && _running && _client is not null)
+        if (fully && _running)
         {
             // hash 必须在本地删除前计算：_store.Delete 会同步清理图片/文件，之后读不到
             var hash = ComputeSyncHash(entry);
             if (hash is not null)
             {
-                _ = Task.Run(async () =>
-                {
-                    for (var attempt = 0; attempt < 3; attempt++)
-                    {
-                        if (await _client.SendDeleteAsync(hash))
-                            return;
-                        await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-                    }
-                });
+                EnqueuePending(JsonSerializer.Serialize(new { type = "delete", payload = new { hash } }));
+                Log.Info($"彻底删除已入补发队列: hash={hash}");
             }
         }
         _store.Delete(entry.Id);
@@ -379,19 +386,11 @@ public sealed class SyncService : IDisposable
     /// <summary>置顶/取消置顶：本地设置 + 发 pin 消息（跨端同步）。</summary>
     public void SetPinned(Entry entry, bool pinned)
     {
-        if (_running && _client is not null)
+        if (_running)
         {
             var hash = ComputeSyncHash(entry);
             if (hash is not null)
-                _ = Task.Run(async () =>
-                {
-                    for (var attempt = 0; attempt < 3; attempt++)
-                    {
-                        if (await _client.SendPinAsync(hash, pinned))
-                            return;
-                        await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-                    }
-                });
+                EnqueuePending(JsonSerializer.Serialize(new { type = "pin", payload = new { hash, pinned } }));
         }
         _store.SetPinned(entry.Id, pinned);
     }
@@ -399,17 +398,86 @@ public sealed class SyncService : IDisposable
     /// <summary>清空历史。fully=false 仅本机；fully=true 发 clear 标记（其他设备/服务器随后清除）。置顶条目均保留。</summary>
     public void ClearAll(bool fully)
     {
-        if (fully && _running && _client is not null)
-            _ = Task.Run(async () =>
-            {
-                for (var attempt = 0; attempt < 3; attempt++)
-                {
-                    if (await _client.SendClearAsync())
-                        return;
-                    await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-                }
-            });
+        if (fully && _running)
+        {
+            // WS 断线时也入队补发（不再等 3 次快速重试后丢弃）：连接恢复后自动重发，手机端必然收到
+            EnqueuePending(JsonSerializer.Serialize(new { type = "clear", payload = new { } }));
+            Log.Info("彻底清空已入补发队列");
+        }
         _store.Clear();
+    }
+
+    /// <summary>待补发标记消息入队（clear/delete/pin 均幂等可安全重发），持久化并立即尝试发送（WS 在线即达）。</summary>
+    private void EnqueuePending(string json)
+    {
+        _pendingOut.Enqueue(json);
+        SavePending();
+        _ = FlushPendingAsync();
+    }
+
+    /// <summary>连接恢复后补发队列（WS 在线逐条发送并出队；失败保留，连接再次恢复时继续；串行防双发）。</summary>
+    private async Task FlushPendingAsync()
+    {
+        if (!_flushLock.Wait(0))
+            return; // 已有 flush 在跑，避免双发
+        try
+        {
+            while (_pendingOut.TryPeek(out var json))
+            {
+                if (!_running || _client is null || !_client.Connected)
+                    return; // 未连接，保留队列等下次连接（Start/Reconnected/Enqueue 都会再触发）
+                if (await _client.SendRawAsync(json))
+                {
+                    if (_pendingOut.TryDequeue(out _))
+                    {
+                        SavePending();
+                        Log.Info("补发队列消息已发送: " + (json.Length > 80 ? json[..80] + "…" : json));
+                        continue;
+                    }
+                    return;
+                }
+                return; // 本次发送失败：等待下次连接再试（WS 断线不反复空转）
+            }
+        }
+        finally
+        {
+            _flushLock.Release();
+        }
+    }
+
+    /// <summary>载入持久化的待补发队列（启动时调用一次；Enqueue 前队列为空则跳过）。</summary>
+    private void LoadPending()
+    {
+        if (_pendingLoaded)
+            return;
+        _pendingLoaded = true;
+        foreach (var json in _settings.PendingSync)
+            _pendingOut.Enqueue(json);
+        if (_settings.PendingSync.Count > 0)
+            Log.Info($"载入待补发消息 {_settings.PendingSync.Count} 条: " + string.Join(", ", _settings.PendingSync.Select(j => j.Length > 60 ? j[..60] + "…" : j)));
+    }
+
+    /// <summary>同步队列快照到设置（并发写用 _saveLock 串行化；Settings.Save 自带 IOException 兜底）。</summary>
+    private void SavePending()
+    {
+        lock (_saveLock)
+        {
+            var list = _settings.PendingSync ??= new List<string>();
+            list.Clear();
+            foreach (var json in _pendingOut)
+                list.Add(json);
+            _settings.Save();
+        }
+    }
+
+    /// <summary>清空待补发队列（退出登录时调用，防消息串发到新账号）。</summary>
+    private void ClearPending()
+    {
+        while (_pendingOut.TryDequeue(out _)) { }
+        lock (_saveLock)
+        {
+            (_settings.PendingSync ??= new List<string>()).Clear();
+        }
     }
 
     /// <summary>跨端同步身份 = 内容哈希。优先用入库时记录的内容哈希（entry.Hash）——
