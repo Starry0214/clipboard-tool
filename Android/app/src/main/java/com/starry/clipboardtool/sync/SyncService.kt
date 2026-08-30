@@ -12,9 +12,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -26,6 +29,12 @@ class SyncService(private val context: Context) {
     private var client: SyncClient? = null
     /** WS 断开期间 HTTP 增量轮询兜底任务。 */
     private var pollingJob: Job? = null
+    /** WS 实时消息队列：单一消费者串行应用，保证 clear/media 不因并发下载产生竞态（清空后被慢消息加回）。 */
+    private val wsChannel = Channel<SyncMessage>(Channel.UNLIMITED)
+    /** 消息应用串行锁：WS 队列消费者与回放/手动同步共用，杜绝并发改库/乱序。 */
+    private val applyLock = Mutex()
+    /** WS 消息消费者 Job：start 时重启，防止多次 start 出现双消费者。 */
+    private var consumerJob: Job? = null
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -83,21 +92,24 @@ class SyncService(private val context: Context) {
                 onMessage = { m ->
                     if (!running) return@connect
                     if (m.seq > 0 && m.seq <= AppState.lastSeq) return@connect
-                    scope.launch {
-                        applyRemote(m, writeClipboard = true)
-                        if (m.seq > AppState.lastSeq) AppState.lastSeq = m.seq
-                        main.post { onHistoryChanged() }
-                    }
+                    wsChannel.trySend(m) // 仅入队，由下方单一消费者串行应用
                 },
                 onStatus = { s -> main.post { onStatus(s) } })
-            // 回放：只入库不写剪贴板（seq 去重）；delete 为彻底删除，任何同步都应用
-            val history = c.fetchHistory(0)
-            history?.forEach { m ->
-                if (m.seq <= AppState.lastSeq) return@forEach
-                applyRemote(m, writeClipboard = false)
-                if (m.seq > AppState.lastSeq) AppState.lastSeq = m.seq
-            }
+            // 回放（增量拉取 seq>lastSeq，服务器已按 seq 过滤）：只入库不写剪贴板；
+            // 失败快速重试（2s/4s），不再静默等到 30s 轮询——clear 等标记消息需尽早应用
+            val history = fetchHistoryRetry(c, AppState.lastSeq)
+            history?.forEach { m -> applySerialized(m, writeClipboard = false) }
             main.post { onHistoryChanged() }
+        }
+        // 实时消费者：回放完成后启动，串行应用 WS 消息（回放先行 + 队列 FIFO + seq 去重，
+        // 杜绝 clear/慢媒体下载竞态与重放/丢失）；start 时先 cancel 旧消费者防双消费
+        consumerJob?.cancel()
+        consumerJob = scope.launch {
+            for (m in wsChannel) {
+                if (!running) break
+                applySerialized(m, writeClipboard = true)
+                main.post { onHistoryChanged() }
+            }
         }
         // WS 断开期间 HTTP 增量轮询兜底：境外中继对长连接不稳，WS 可能长时间连不上，
         // 轮询保证消息不因 WS 断线而丢失（WS 恢复后实时推送接管，轮询自动跳过）
@@ -108,11 +120,7 @@ class SyncService(private val context: Context) {
                 val cl = client ?: continue
                 if (cl.isConnected()) continue
                 val hist = cl.fetchHistory(AppState.lastSeq) ?: continue
-                hist.forEach { m ->
-                    if (m.seq > 0 && m.seq <= AppState.lastSeq) return@forEach
-                    applyRemote(m, writeClipboard = false)
-                    if (m.seq > AppState.lastSeq) AppState.lastSeq = m.seq
-                }
+                hist.forEach { m -> applySerialized(m, writeClipboard = false) }
                 main.post { onHistoryChanged() }
             }
         }
@@ -145,7 +153,7 @@ class SyncService(private val context: Context) {
             val totalBytes = history.sumOf { msgBytes(it) }.coerceAtLeast(1)
             var doneBytes = 0L
             history.forEach { m ->
-                applyRemote(m, writeClipboard = false)
+                applySerialized(m, writeClipboard = false)
                 if (m.seq > maxSeq) maxSeq = m.seq
                 n++
                 doneBytes += msgBytes(m)
@@ -297,12 +305,9 @@ class SyncService(private val context: Context) {
         onLocalClip()
         val c = client ?: return
         scope.launch {
-            val history = c.fetchHistory(AppState.lastSeq) ?: return@launch
-            history.forEach { m ->
-                if (m.seq > 0 && m.seq <= AppState.lastSeq) return@forEach
-                applyRemote(m, writeClipboard = true)
-                if (m.seq > AppState.lastSeq) AppState.lastSeq = m.seq
-            }
+            // 失败快速重试 1 次：获焦仅一次机会，境外中继瞬时失败会让 clear 延迟到二次进入才生效
+            val history = fetchHistoryRetry(c, AppState.lastSeq, attempts = 2)
+            history?.forEach { m -> applySerialized(m, writeClipboard = true) }
             main.post { onHistoryChanged() }
         }
     }
@@ -363,6 +368,28 @@ class SyncService(private val context: Context) {
             }
         }
         main.post { onHistoryChanged() }
+    }
+
+    /** fetchHistory 失败快速重试（指数间隔），避免单次瞬时失败把 clear/delete 标记拖到 30s 轮询才应用。 */
+    private suspend fun fetchHistoryRetry(c: SyncClient, since: Long, attempts: Int = 3): List<SyncMessage>? {
+        var hist = c.fetchHistory(since)
+        var wait = 2000L
+        for (i in 1 until attempts) {
+            if (hist != null) return hist
+            delay(wait)
+            wait *= 2
+            hist = c.fetchHistory(since)
+        }
+        return hist
+    }
+
+    /** 串行应用远程消息：锁内做 seq 去重 + 入库（+剪贴板写入），WS 队列/回放/手动同步共用，杜绝并发竞态。 */
+    private suspend fun applySerialized(m: SyncMessage, writeClipboard: Boolean) {
+        applyLock.withLock {
+            if (m.seq > 0 && m.seq <= AppState.lastSeq) return
+            applyRemote(m, writeClipboard)
+            if (m.seq > AppState.lastSeq) AppState.lastSeq = m.seq
+        }
     }
 
     private suspend fun applyRemote(m: SyncMessage, writeClipboard: Boolean) {

@@ -78,8 +78,9 @@ func TestMessagesAndMedia(t *testing.T) {
 	if err != nil || len(msgs) != 1 || msgs[0].Type != "clip_text" || string(msgs[0].Payload) != string(payload) || msgs[0].Seq != 1 {
 		t.Fatalf("MessagesSince = %+v, %v", msgs, err)
 	}
-	if got, err := s.MessagesSince(uid, msgs[0].Ts); err != nil || len(got) != 0 {
-		t.Fatalf("MessagesSince(since=ts) = %+v, %v", got, err)
+	// 增量过滤按 seq（客户端 SyncLastSeq 语义）：since=首条 seq 后应无更旧消息
+	if got, err := s.MessagesSince(uid, msgs[0].Seq); err != nil || len(got) != 0 {
+		t.Fatalf("MessagesSince(since=%d) = %+v, %v", msgs[0].Seq, got, err)
 	}
 
 	mediaID, err := s.InsertMedia(uid, []byte("PNGDATA"))

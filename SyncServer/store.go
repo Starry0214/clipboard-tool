@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -29,11 +30,46 @@ type Device struct {
 }
 
 type Message struct {
-	Type           string          `json:"type"`
-	OriginDeviceID int64           `json:"originDeviceId"`
-	Seq            int64           `json:"seq"`
-	Ts             int64           `json:"ts"`
-	Payload        json.RawMessage `json:"payload"`
+	Type           string  `json:"type"`
+	OriginDeviceID int64   `json:"originDeviceId"`
+	Seq            int64   `json:"seq"`
+	Ts             int64   `json:"ts"`
+	Payload        Payload `json:"payload"`
+}
+
+// Payload 兼容 TEXT/BLOB 存储的 payload 字节：modernc 驱动对 TEXT 列返回 string、
+// BLOB 返回 []byte，直接 Scan 到 json.RawMessage 会因 TEXT 报 unsupported Scan（整个 history 500）。
+// 自定义 Scanner + 原样 Marshal/Unmarshal（非法 JSON 由 json.RawMessage 语义兜底）。
+type Payload []byte
+
+func (p *Payload) Scan(v any) error {
+	switch x := v.(type) {
+	case []byte:
+		*p = append((*p)[:0], x...)
+	case string:
+		*p = []byte(x)
+	case nil:
+		*p = nil
+	default:
+		return fmt.Errorf("payload: unsupported Scan type %T", v)
+	}
+	return nil
+}
+
+func (p Payload) MarshalJSON() ([]byte, error) {
+	if len(p) == 0 {
+		return []byte("{}"), nil
+	}
+	// 非法 JSON payload 输出 null（而不是让整个 history 编码失败）：单条坏数据不拖垮全量同步
+	if json.Valid(p) {
+		return p, nil
+	}
+	return []byte("null"), nil
+}
+
+func (p *Payload) UnmarshalJSON(b []byte) error {
+	*p = append((*p)[:0], b...)
+	return nil
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -82,6 +118,7 @@ CREATE TABLE IF NOT EXISTS media (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_ts ON messages(user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_user_seq ON messages(user_id, seq);
 CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);`)
 	if err != nil {
 		return err
@@ -235,8 +272,10 @@ func (s *Store) nextSeq(userID int64) (int64, error) {
 	return seq, err
 }
 
+// MessagesSince 返回该用户 seq > since 的消息（since 即客户端持久化的 SyncLastSeq，按 seq 增量，
+// 与控制消息/内容消息统一排序；旧实现按 ts 过滤导致客户端传 seq 恒真、每次都拉全量历史——慢网下超时丢同步）。
 func (s *Store) MessagesSince(userID int64, since int64) ([]Message, error) {
-	rows, err := s.db.Query(`SELECT type, origin_device_id, seq, ts, payload FROM messages WHERE user_id = ? AND ts > ? ORDER BY ts`, userID, since)
+	rows, err := s.db.Query(`SELECT type, origin_device_id, seq, ts, payload FROM messages WHERE user_id = ? AND seq > ? ORDER BY seq`, userID, since)
 	if err != nil {
 		return nil, err
 	}
