@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -102,8 +103,20 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
     }
 
     DisposableEffect(Unit) {
-        AppState.syncService?.onHistoryChanged = { refresh++ }
-        onDispose { AppState.syncService?.onHistoryChanged = {} }
+        // 限频刷新：同步消息可能成批到达（一次回放几十条），每条都 refresh++ 会让列表高频重建卡顿。
+        // 去抖合并：末次消息后 250ms 内只刷一次（期间再来的消息重置计时）。
+        var refreshJob: kotlinx.coroutines.Job? = null
+        AppState.syncService?.onHistoryChanged = {
+            refreshJob?.cancel()
+            refreshJob = scope.launch {
+                kotlinx.coroutines.delay(250)
+                refresh++
+            }
+        }
+        onDispose {
+            AppState.syncService?.onHistoryChanged = {}
+            refreshJob?.cancel()
+        }
     }
 
     val entries = remember(refresh, search, typeFilter, sourceFilter) {
@@ -176,31 +189,31 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(8.dp))
+            // 分组结果用 remember(entries) 缓存：仅当列表数据变化时重算（否则每次重组都全量 groupBy+排序，576 条时卡顿）
+            val grouped = remember(entries) {
+                val pinnedItems = entries.filter { it.pinned }
+                (
+                    if (pinnedItems.isNotEmpty())
+                        listOf("📌 置顶" to pinnedItems.map { it to true })
+                    else emptyList()
+                    ) + entries.filter { !it.pinned }
+                    .groupBy { groupLabel(it.createdAt) }
+                    .entries
+                    .sortedByDescending { (_, list) -> list.maxOf { it.createdAt } }
+                    .map { (label, list) -> label to list.map { it to false } }
+            }
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 // 分组顺序修复：groupBy 按 entries 首次出现建 key，置顶旧条目排第一会先建其
                 // 「昨天」key，把「今天」header 压到下面。非置顶条目按组内最新时间倒序，
                 // 置顶条目独立成组恒居首（header「📌 置顶」），与普通分组共用同一渲染路径，
                 // 保留多选勾选与长按菜单能力。
-                val pinnedItems = entries.filter { it.pinned }
-                val grouped = (
-                    if (pinnedItems.isNotEmpty())
-                        listOf("📌 置顶" to pinnedItems.map { it to true })
-                    else emptyList()
-                ) + entries.filter { !it.pinned }
-                    .groupBy { groupLabel(it.createdAt) }
-                    .entries
-                    .sortedByDescending { (_, list) -> list.maxOf { it.createdAt } }
-                    .map { (label, list) -> label to list.map { it to false } }
                 grouped.forEach { (label, pairList) ->
                     item(key = "h_${label}") {
                         if (label.startsWith("📌")) {
-                            Row(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text("U0001F4CC", style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(end = 4.dp))
-                                Text("置顶", style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary)
-                            }
+                            // 置顶分组标题：label 本身是 "📌 置顶"（grouped 构建时拼接），直接显示
+                            Text(label, style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
                         } else {
                             Text(label, style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -322,18 +335,7 @@ private fun EntryCard(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             when (entry.type) {
-                "image" -> {
-                    val bmp = remember(entry.id) {
-                        entry.thumb?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
-                    }
-                    if (bmp != null) {
-                        Image(bmp.asImageBitmap(), contentDescription = null,
-                            modifier = Modifier.size(48.dp)
-                                .clip(RoundedCornerShape(10.dp)))
-                    } else {
-                        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { Text("图") }
-                    }
-                }
+                "image" -> ThumbImage(thumbBytes = entry.thumb, size = 48.dp, corner = 10.dp)
                 "file" -> {
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         Text("📄", style = MaterialTheme.typography.headlineSmall)
@@ -375,7 +377,7 @@ private fun PinBadge() {
         color = MaterialTheme.colorScheme.primaryContainer) {
         Row(modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("U0001F4CC ", color = MaterialTheme.colorScheme.onPrimaryContainer,
+            Text("\uD83D\uDCCC ", color = MaterialTheme.colorScheme.onPrimaryContainer,
                 fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
             Text("置顶", color = MaterialTheme.colorScheme.onPrimaryContainer,
                 fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
@@ -430,15 +432,9 @@ private fun EntryMenuContent(context: android.content.Context,
     // 预览区：不可交互的自定义区块（不用 enabled=false 菜单项，避免 Material3 灰色半透明）
     when (entry.type) {
         "image" -> {
-            val bmp = remember(entry.id) {
-                entry.thumb?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
-            }
-            if (bmp != null) {
-                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center) {
-                    Image(bmp.asImageBitmap(), contentDescription = "图片预览",
-                        modifier = Modifier.size(96.dp).clip(RoundedCornerShape(10.dp)))
-                }
+            Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center) {
+                ThumbImage(thumbBytes = entry.thumb, size = 96.dp, corner = 10.dp)
             }
         }
         "text" -> {
@@ -498,6 +494,65 @@ private fun EntryMenuContent(context: android.content.Context,
     DropdownMenuItem(
         text = { Text("取消") },
         onClick = { onDismiss() })
+}
+
+/** 缩略图：后台解码 + 内存 LRU 缓存（滚动不重复解码，滑动流畅）。
+ * key = thumb 字节的哈希（相同缩略图共用缓存，LazyColumn 回收后再滑回不卡）。 */
+@Composable
+private fun ThumbImage(thumbBytes: ByteArray?, size: androidx.compose.ui.unit.Dp, corner: androidx.compose.ui.unit.Dp) {
+    if (thumbBytes == null) {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) { Text("图") }
+        return
+    }
+    val key = remember(thumbBytes) { ThumbCache.keyOf(thumbBytes) }
+    var bmp by remember { mutableStateOf<android.graphics.Bitmap?>(ThumbCache.get(key)) }
+    LaunchedEffect(key) {
+        if (bmp == null) {
+            bmp = withContext(Dispatchers.IO) { ThumbCache.decode(thumbBytes, key) }
+        }
+    }
+    val image = bmp?.asImageBitmap()
+    if (image != null) {
+        Image(image, contentDescription = null,
+            modifier = Modifier.size(size).clip(RoundedCornerShape(corner)))
+    } else {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) { Text("图") }
+    }
+}
+
+/** 缩略图解码缓存：LRU，上限 120 项（列表滚动视口约 10-20 条，留足滚动余量；防内存无限增长）。 */
+private object ThumbCache {
+    private const val MAX = 120
+    private val cache = object : LinkedHashMap<String, android.graphics.Bitmap>(MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, android.graphics.Bitmap>?) =
+            size > MAX
+    }
+
+    fun keyOf(bytes: ByteArray): String {
+        var h = 1125899906842597L
+        var i = 0
+        val n = bytes.size
+        // 取字节做 64 位 FNV 哈希（比 sha 快，碰撞可忽略）
+        while (i < n) {
+            h = (h xor bytes[i].toLong() and 0xffL) * 1099511628211L
+            i++
+        }
+        return java.lang.Long.toHexString(h)
+    }
+
+    fun get(key: String): android.graphics.Bitmap? = synchronized(this) { cache[key] }
+
+    fun decode(bytes: ByteArray, key: String): android.graphics.Bitmap? {
+        // 采样解码：缩略图最大 200px，列表显示 48dp（~144px @3x），200px 足够；inSampleSize 防大 thumb 全尺寸
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 256 && bounds.outHeight / (sample * 2) >= 256) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        val b = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        synchronized(this) { cache[key] = b }
+        return b
+    }
 }
 
 /** 调用系统应用打开图片/文件条目（FileProvider 暴露，ACTION_VIEW）。成功返回 null。 */

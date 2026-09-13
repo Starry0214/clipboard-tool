@@ -113,9 +113,15 @@ class SyncClient(private val baseUrl: String, private val token: String) {
             .url(baseUrl.trimEnd('/') + "/api/media/$id")
             .header("Authorization", "Bearer $token")
             .build()).execute().use { resp ->
-            if (resp.code != 200) null else resp.body?.bytes()
+            if (resp.code != 200) {
+                android.util.Log.e("ClipSync", "downloadMedia id=$id status=${resp.code}")
+                null
+            } else resp.body?.bytes()
         }
-    }.getOrNull()
+    }.getOrElse {
+        android.util.Log.e("ClipSync", "downloadMedia id=$id failed: ${it.javaClass.simpleName}: ${it.message}")
+        null
+    }
 
     suspend fun fetchHistory(since: Long): List<SyncMessage>? = runCatching {
         http.newCall(Request.Builder()
@@ -128,8 +134,9 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         }
     }.getOrNull()
 
-    /** 建立 WS 长连接；断开后指数退避重连（1s→60s）直到 close()。 */
-    fun connect(onMessage: (SyncMessage) -> Unit, onStatus: (String) -> Unit) {
+    /** 建立 WS 长连接；断开后指数退避重连（1s→60s）直到 close()。
+     * @param onConnected WS 每次握手成功（含重连）后回调——订阅方在此补传待发队列/补拉历史。 */
+    fun connect(onMessage: (SyncMessage) -> Unit, onStatus: (String) -> Unit, onConnected: () -> Unit = {}) {
         running = true
         scope.launch {
             var delayMs = 1000L
@@ -140,6 +147,7 @@ class SyncClient(private val baseUrl: String, private val token: String) {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             connected = true
                             onStatus("已连接")
+                            onConnected()
                         }
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             onMessage(parseSyncMessage(text))
@@ -188,6 +196,11 @@ class SyncClient(private val baseUrl: String, private val token: String) {
     fun sendPin(hash: String, pinned: Boolean): Boolean {
         val payload = JSONObject().put("hash", hash).put("pinned", pinned)
         return send("""{"type":"pin","payload":$payload}""")
+    }
+
+    /** 发送彻底清空标记（服务器广播到其他设备，本地清空由调用方执行）。 */
+    fun sendClear(): Boolean {
+        return send("""{"type":"clear","payload":{}}""")
     }
 
     private fun send(json: String): Boolean {

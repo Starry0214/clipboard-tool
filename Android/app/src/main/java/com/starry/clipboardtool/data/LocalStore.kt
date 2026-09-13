@@ -147,6 +147,31 @@ class LocalStore(context: Context) {
         }
     }
 
+    /** 按内容哈希反查条目（待发队列补传定位 content 用）；无则 null。 */
+    fun findByHash(hash: String): Entry? {
+        db.rawQuery("SELECT id, type, content, hash, thumb, source, created_at, pinned FROM entries WHERE hash = ?",
+            arrayOf(hash)).use { c ->
+            if (!c.moveToFirst()) return null
+            // 列序：id, type, content, hash, thumb, source, created_at, pinned
+            return Entry(c.getLong(0), c.getString(1), c.getString(2), c.getBlob(4), c.getString(5), c.getString(3), c.getLong(6),
+                pinned = c.getInt(7) != 0)
+        }
+    }
+
+    /** 按 hash 判断图片/文件实体的文件是否仍存在（补传前判据：DB 行在但文件失 = 不可恢复）。 */
+    fun contentFileExists(hash: String): Boolean {
+        db.rawQuery("SELECT type, content FROM entries WHERE hash = ?", arrayOf(hash)).use { c ->
+            if (!c.moveToFirst()) return false
+            val type = c.getString(0)
+            val content = c.getString(1)
+            if (type != "image" && type != "file") return true
+            return content.isNotEmpty() && File(content).exists()
+        }
+    }
+
+    /** 是否存在该内容哈希的条目（待发队列幂等去重/远端删除判断用）。 */
+    fun existsByHash(hash: String): Boolean = exists(hash)
+
     private fun touch(hash: String) {
         db.execSQL("UPDATE entries SET created_at = ? WHERE hash = ?",
             arrayOf(System.currentTimeMillis() / 1000, hash))
@@ -241,9 +266,17 @@ class LocalStore(context: Context) {
         return if (f.exists()) f.readBytes() else null
     }
 
-    /** 生成 ≤max 最长边的 PNG 缩略图；透明 PNG 先合成白色背景（列表/预览黑底显示为白）。 */
+    /** 生成 ≤max 最长边的 PNG 缩略图；透明 PNG 先合成白色背景（列表/预览黑底显示为白）。
+     * 大图（如相册 9MP+ JPEG）先 inSampleSize 预采样再解码，避免全尺寸解码 OOM/失败返回 null（列表变"图"字占位）。 */
     fun makeThumb(bytes: ByteArray, max: Int = 200): ByteArray? {
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        // 第一步：只读边界，算 2 的幂采样率（目标解码像素 ≤ max*max*4 即解码边长≤2*max 量级）
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= max && bounds.outHeight / (sample * 2) >= max) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         val scale = max.toFloat() / maxOf(bmp.width, bmp.height)
         val scaled = if (scale < 1f)
             Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
@@ -267,20 +300,30 @@ class LocalStore(context: Context) {
         return result
     }
 
-    /** 修复 alpha 全 0 的历史图片（Windows 端旧版同步来的剪贴板 DIB 位图 alpha 不可信）：
-     * 原图重写为不透明 PNG 并重新生成缩略图，否则列表/预览显示空白。启动时调用一次。 */
+    /** 启动自愈：①补缺失缩略图（历史/异常导致 thumb=null，如大图解码失败落库的条目）；
+     * ②修复 alpha 全 0 的历史图片（Windows 端旧版同步来的剪贴板 DIB 位图 alpha 不可信）。
+     * 大图全部走采样解码（makeThumb 内部），避免全尺寸解码 OOM。启动时调用一次。 */
     fun repairTransparentImages() {
-        db.rawQuery("SELECT id, type, content FROM entries WHERE type = 'image'", null).use { c ->
+        db.rawQuery("SELECT id, type, content, thumb FROM entries WHERE type = 'image'", null).use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val content = c.getString(2)
+                val hasThumb = !c.isNull(3)
                 try {
                     val f = File(content)
                     if (!f.exists()) continue
                     val bytes = f.readBytes()
                     if (bytes.isEmpty()) continue
+                    // ① thumb 缺失 → 直接补（makeThumb 内部采样解码，大图安全）
+                    if (!hasThumb) {
+                        val thumb = makeThumb(bytes)
+                        if (thumb != null) {
+                            db.execSQL("UPDATE entries SET thumb = ? WHERE id = ?", arrayOf(thumb, id.toString()))
+                        }
+                        continue // 不透明图补完即可；透明图由 makeThumb 合成白底，无需再走 alpha 分支
+                    }
+                    // ② alpha 修复（仅对已有 thumb 的条目）
                     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-                    // alpha 通道存在且全 0（无任何不透明像素）→ 剪贴板 DIB 不可信 alpha，转不透明
                     if (!bmp.hasAlpha()) continue
                     val px = IntArray(bmp.width * bmp.height)
                     bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)

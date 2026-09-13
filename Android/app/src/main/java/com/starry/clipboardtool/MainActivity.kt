@@ -111,7 +111,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 分享接收：解析入库，转 ShareUploadService 后台同步（通知栏进度）；返回 true 表示已处理（调用方 finish 回原 App）。 */
+    /** 分享接收：入库 + 转 ShareUploadService 后台同步（先入待发队列再入库，覆盖重复重分享补传）；
+     * 返回 true 表示已处理（调用方 finish 回原 App）。 */
     private fun handleShareIntent(intent: Intent?): Boolean {
         if (intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_SEND_MULTIPLE) return false
         val entries = ClipboardEvents.readShare(this, intent, AppState.store)
@@ -119,17 +120,15 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "无法读取分享内容", Toast.LENGTH_SHORT).show()
             return true
         }
-        val added = AppState.syncService?.addShareEntries(entries) ?: emptyList()
-        if (added.isEmpty()) {
-            Toast.makeText(this, "内容已在剪贴板历史中", Toast.LENGTH_SHORT).show()
-            return true
-        }
         if (AppState.token.isEmpty()) {
+            // 未登录：仅存本地
+            AppState.syncService?.addShareEntries(entries)
             Toast.makeText(this, "内容已保存到本地（未登录不同步）", Toast.LENGTH_SHORT).show()
             return true
         }
-        ShareUploadService.start(this, added)
-        Toast.makeText(this, "已接收，正在后台同步（通知栏查看进度）", Toast.LENGTH_SHORT).show()
+        // 已登录：交 ShareUploadService（先 uploadEntries 入队补传、再 addShareEntries 入库去重）
+        ShareUploadService.start(this, entries)
+        Toast.makeText(this, "已接收，正在同步到电脑端（通知栏查看进度）", Toast.LENGTH_SHORT).show()
         return true
     }
 }
