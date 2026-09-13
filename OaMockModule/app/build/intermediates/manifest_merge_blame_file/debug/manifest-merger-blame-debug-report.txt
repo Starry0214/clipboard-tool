@@ -1,0 +1,39 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="com.tools.commutesync"
+4    android:versionCode="1"
+5    android:versionName="1.0.0" >
+6
+7    <uses-sdk
+8        android:minSdkVersion="26"
+9        android:targetSdkVersion="34" />
+10
+11    <application
+11-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:4:5-16:19
+12        android:allowBackup="false"
+12-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:5:9-36
+13        android:debuggable="true"
+14        android:extractNativeLibs="false"
+15        android:label="CommuteSync" >
+15-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:6:9-36
+16        <meta-data
+16-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:7:9-9:36
+17            android:name="xposedmodule"
+17-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:8:13-40
+18            android:value="true" />
+18-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:9:13-33
+19        <meta-data
+19-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:10:9-12:40
+20            android:name="xposeddescription"
+20-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:11:13-45
+21            android:value="通勤数据同步组件" />
+21-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:12:13-37
+22        <meta-data
+22-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:13:9-15:34
+23            android:name="xposedminversion"
+23-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:14:13-44
+24            android:value="82" />
+24-->C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\AndroidManifest.xml:15:13-31
+25    </application>
+26
+27</manifest>

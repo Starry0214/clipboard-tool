@@ -32,6 +32,13 @@ public sealed class SyncService : IDisposable
     /// <summary>持久化队列写锁：Enqueue（调用线程）与 Flush（后台）并发写 settings 时串行化。</summary>
     private readonly object _saveLock = new();
     private bool _pendingLoaded;
+    /// <summary>回放/轮询串行锁：启动回放、重连补拉、断线轮询三路并发时，防两条路径同时下载同一媒体、
+    /// 或一条路径 seq 停顿把另一条已推进的 lastSeq 拽回导致重复回放。</summary>
+    private readonly SemaphoreSlim _replayLock = new(1, 1);
+    /// <summary>媒体下载失败的消息（图片/文件字节没拿到）。不推进 lastSeq——下次重连/轮询按 seq>lastSeq
+    /// 自然重试；超过上限则放弃并推进游标，防永久卡死后续增量同步。</summary>
+    private readonly ConcurrentDictionary<long, int> _mediaFailSeqs = new();
+    private const int MediaFailMax = 5;
 
     public SyncService(ClipboardStore store, ClipboardMonitor monitor, Settings settings, string dataDir)
     {
@@ -159,17 +166,41 @@ public sealed class SyncService : IDisposable
         {
             var history = await _client.FetchHistoryAsync();
             if (history is not null)
-                foreach (var m in history)
+            {
+                await _replayLock.WaitAsync();
+                try
                 {
-                    if (m.Seq <= _settings.SyncLastSeq)
-                        continue; // 已处理过（跨重启去重）
-                    await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
-                    if (m.Seq > _settings.SyncLastSeq)
+                    long maxSeq = _settings.SyncLastSeq;
+                    foreach (var m in history)
                     {
-                        _settings.SyncLastSeq = m.Seq;
+                        if (m.Seq > 0 && m.Seq <= _settings.SyncLastSeq)
+                            continue; // 已处理过（跨重启去重）
+                        var ok = await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
+                        if (!ok && m.Seq > 0)
+                        {
+                            var fails = _mediaFailSeqs.AddOrUpdate(m.Seq, 1, (_, n) => n + 1);
+                            if (fails < MediaFailMax)
+                            {
+                                Log.Error($"同步媒体入库失败(第 {fails} 次): seq={m.Seq}，保持 lastSeq={_settings.SyncLastSeq} 等待重试");
+                                break; // seq 有停顿：后面的消息留待补拉重试
+                            }
+                            Log.Error($"同步媒体入库最终失败: seq={m.Seq}（服务器 media 仍在，手动同步可找回）");
+                            _mediaFailSeqs.TryRemove(m.Seq, out _);
+                        }
+                        if (m.Seq > maxSeq)
+                            maxSeq = m.Seq;
+                    }
+                    if (maxSeq > _settings.SyncLastSeq)
+                    {
+                        _settings.SyncLastSeq = maxSeq;
                         _settings.Save();
                     }
                 }
+                finally
+                {
+                    _replayLock.Release();
+                }
+            }
             _ = _client.ConnectAsync(_cts.Token);
             SetStatus("已连接");
             Log.Info($"同步已连接: base={BaseUrl}, history={history?.Count ?? -1}, lastSeq={_settings.SyncLastSeq}");
@@ -290,7 +321,19 @@ public sealed class SyncService : IDisposable
             if (m.Seq > 0 && m.Seq <= _settings.SyncLastSeq)
                 return; // 已处理过
             Log.Info($"同步收到消息: {m.Type} origin={m.OriginDeviceId} seq={m.Seq}");
-            await ApplyRemote(m, isReplay: false); // delete 只来自彻底删除，任何同步都应用
+            var ok = await ApplyRemote(m, isReplay: false); // delete 只来自彻底删除，任何同步都应用
+            if (!ok && m.Seq > 0)
+            {
+                // 媒体下载失败：不推进 lastSeq，留待重连补拉/轮询重试；超限放弃并跳过，防卡死增量游标
+                var fails = _mediaFailSeqs.AddOrUpdate(m.Seq, 1, (_, n) => n + 1);
+                if (fails < MediaFailMax)
+                {
+                    Log.Error($"同步媒体入库失败(第 {fails} 次): seq={m.Seq}，保持 lastSeq={_settings.SyncLastSeq} 等待重试");
+                    return;
+                }
+                Log.Error($"同步媒体入库最终失败: seq={m.Seq}（服务器 media 仍在，手动同步可找回）");
+                _mediaFailSeqs.TryRemove(m.Seq, out _);
+            }
             if (m.Seq > _settings.SyncLastSeq)
             {
                 _settings.SyncLastSeq = m.Seq;
@@ -312,6 +355,10 @@ public sealed class SyncService : IDisposable
             return;
         _ = Task.Run(async () =>
         {
+            // 三路（启动回放/重连补拉/断线轮询）共用本方法：并发时下载同一媒体、且慢路径会把
+            // 快路径已推进的 lastSeq 拽回旧值造成重复回放——用信号量串行化，拿不到锁直接跳过（下个周期再来）。
+            if (!await _replayLock.WaitAsync(0))
+                return;
             try
             {
                 var history = await _client!.FetchHistoryAsync(_settings.SyncLastSeq);
@@ -322,7 +369,18 @@ public sealed class SyncService : IDisposable
                 {
                     if (m.Seq > 0 && m.Seq <= _settings.SyncLastSeq)
                         continue; // 已处理过
-                    await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
+                    var ok = await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
+                    if (!ok && m.Seq > 0)
+                    {
+                        var fails = _mediaFailSeqs.AddOrUpdate(m.Seq, 1, (_, n) => n + 1);
+                        if (fails < MediaFailMax)
+                        {
+                            Log.Error($"同步媒体入库失败(第 {fails} 次): seq={m.Seq}，保持 lastSeq={_settings.SyncLastSeq} 等待重试");
+                            break; // seq 有停顿：后面的消息留待下次补拉（防乱序应用 clear/delete 标记）
+                        }
+                        Log.Error($"同步媒体入库最终失败: seq={m.Seq}（服务器 media 仍在，手动同步可找回）");
+                        _mediaFailSeqs.TryRemove(m.Seq, out _);
+                    }
                     if (m.Seq > maxSeq)
                         maxSeq = m.Seq;
                 }
@@ -339,10 +397,15 @@ public sealed class SyncService : IDisposable
             {
                 Log.Error("同步补拉失败", ex);
             }
+            finally
+            {
+                _replayLock.Release();
+            }
         });
     }
 
-    /// <summary>手动同步服务器到本地：全量拉取（含 delete 记录）并应用——删除仅在此路径传播；本地已删条目可从服务器找回。</summary>
+    /// <summary>手动同步服务器到本地：全量拉取（含 delete 记录）并应用——删除仅在此路径传播；本地已删条目可从服务器找回。
+    /// 媒体下载失败不推进游标、计入重试次数，但手动同步本身总会完整重放一遍，即失败的图片/文件的最终找回通道。</summary>
     public async Task<string?> SyncNowAsync()
     {
         if (_client is null || !_running)
@@ -350,18 +413,28 @@ public sealed class SyncService : IDisposable
         var history = await _client.FetchHistoryAsync(0);
         if (history is null)
             return "同步失败：无法连接服务器";
-        var n = 0;
-        long maxSeq = _settings.SyncLastSeq;
-        foreach (var m in history)
+        await _replayLock.WaitAsync();
+        try
         {
-            await ApplyRemote(m, isReplay: true);
-            if (m.Seq > maxSeq)
-                maxSeq = m.Seq;
-            n++;
+            var n = 0;
+            var mediaFailed = 0;
+            long maxSeq = _settings.SyncLastSeq;
+            foreach (var m in history)
+            {
+                if (!await ApplyRemote(m, isReplay: true))
+                    mediaFailed++;
+                if (m.Seq > maxSeq)
+                    maxSeq = m.Seq;
+                n++;
+            }
+            _settings.SyncLastSeq = maxSeq;
+            _settings.Save();
+            return mediaFailed > 0 ? $"同步完成（处理 {n} 条，{mediaFailed} 条媒体下载失败，稍后自动重试）" : $"同步完成（处理 {n} 条）";
         }
-        _settings.SyncLastSeq = maxSeq;
-        _settings.Save();
-        return $"同步完成（处理 {n} 条）";
+        finally
+        {
+            _replayLock.Release();
+        }
     }
 
     /// <summary>
@@ -518,7 +591,8 @@ public sealed class SyncService : IDisposable
         return null;
     }
 
-    private async Task ApplyRemote(SyncMessage m, bool isReplay)
+    /// <summary>应用一条远端消息。返回 false = 图片/文件媒体字节下载失败（未入库），调用方据此决定是否推进 lastSeq。</summary>
+    private async Task<bool> ApplyRemote(SyncMessage m, bool isReplay)
     {
         switch (m.Type)
         {
@@ -546,22 +620,32 @@ public sealed class SyncService : IDisposable
                 break;
             }
             case "clip_image" when m.MediaId is not null:
-                await ApplyRemoteMedia(m, "image");
-                break;
+                return await ApplyRemoteMedia(m, "image");
             case "clip_file" when m.MediaId is not null:
                 // 手机端常把图片按文件发送（分享/保存到相册后复制的是文件而非剪贴板位图），
                 // 收到的是 clip_file 但扩展名是图片：按图片入库并生成缩略图，否则显示在"文件"分类、无预览。
                 // 2026-08-21 实测：手机发 Image_xxx.jpg 作为 clip_file，Windows 误存 file 条目。
-                await ApplyRemoteMedia(m, IsImageName(m.Name) ? "image" : "file");
-                break;
+                return await ApplyRemoteMedia(m, IsImageName(m.Name) ? "image" : "file");
         }
+        return true;
     }
 
-    private async Task ApplyRemoteMedia(SyncMessage m, string type)
+    private async Task<bool> ApplyRemoteMedia(SyncMessage m, string type)
     {
-        var bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!));
+        // 指数退避重试下载（1s/2s/4s）：境外中继抖动下单次 GET /api/media 易失败，
+        // 旧版静默 return null 直接丢消息且零日志（2026-09-13 手机图片同步丢失根因）。
+        byte[]? bytes = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0)
+                await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
+            bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!));
+            if (bytes is { Length: > 0 })
+                break;
+            Log.Error($"同步媒体下载失败(第 {attempt + 1} 次): {m.Type} mediaId={m.MediaId} seq={m.Seq}");
+        }
         if (bytes is null || bytes.Length == 0)
-            return;
+            return false;
         var safeName = SanitizeName(m.Name ?? (type == "image" ? "image.png" : "file.bin"));
         // 图片/文件都用服务器传来的原始文件名（分享图片有 DISPLAY_NAME 原名）；仅本地剪贴板位图无名字时走时间戳命名
         var localPath = type == "image" && string.IsNullOrEmpty(m.Name)
@@ -584,6 +668,8 @@ public sealed class SyncService : IDisposable
         {
             try { File.Delete(localPath); } catch (IOException) { } // 去重未新增时清理残留文件
         }
+        _mediaFailSeqs.TryRemove(m.Seq, out _); // 成功入库：清除失败计数
+        return true;
     }
 
     /// <summary>按扩展名判断是否为图片（手机端分享/复制图片常以 clip_file 携带 .jpg/.png 等）。

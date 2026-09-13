@@ -110,11 +110,15 @@ public sealed class SyncClient : IDisposable
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
             using var resp = await Http.SendAsync(req).ConfigureAwait(false);
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
+            {
+                Log.Error($"媒体下载 HTTP 失败: mediaId={mediaId} status={(int)resp.StatusCode}");
                 return null;
+            }
             return await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            Log.Error($"媒体下载异常: mediaId={mediaId} {ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }

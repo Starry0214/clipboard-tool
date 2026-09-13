@@ -132,11 +132,18 @@ public static class Paster
         }
     }
 
-    private static void SetClipboardImage(byte[] png)
+    /// <summary>写图片到剪贴板：同时提供 CF_DIB（通用位图）与注册格式 "PNG"（真实 PNG 编码字节）。
+    /// 关键修复：原实现把 entry 的原始字节（手机端分享常是 JPEG）直接塞进名为 "PNG" 的格式——
+    /// 标签是 PNG、内容却是 JPEG。Chrome 粘贴图片时会优先枚举并读取名为 "PNG" 的剪贴板格式按 PNG 解码，
+    /// 解码失败导致 getAsFile() 返回空/错误 MIME，被前端 image/{png,jpeg,webp,gif} 白名单拦下。
+    /// 现改为按文件头解码后统一重编码为合法 PNG 填入 "PNG" 格式，与 CF_DIB 双保险。</summary>
+    private static void SetClipboardImage(byte[] data)
     {
-        using var bmp = BitmapFromPng(png);
+        var src = ClipboardMonitor.DecodePng(data);   // 按文件头自动识别 PNG/JPEG/GIF…
+        using var bmp = BitmapFromSource(src);        // → GDI+ Bitmap（CF_DIB 源，内部处理透明合成白底）
         var hDib = ConvertToDib(bmp);
-        var hPng = CopyBytesToHGlobal(png);
+        var realPng = ClipboardMonitor.EncodePng(src);// 真实 PNG 编码（原始是 JPEG 时不再误标为 PNG）
+        var hPng = CopyBytesToHGlobal(realPng);
         try
         {
             if (!NativeMethods.OpenClipboard(IntPtr.Zero))
@@ -172,15 +179,6 @@ public static class Paster
         var h = Marshal.AllocHGlobal(bytes.Length);
         Marshal.Copy(bytes, 0, h, bytes.Length);
         return h;
-    }
-
-    /// <summary>图片 BLOB（PNG/JPEG 等，按文件头自动识别格式）→ System.Drawing.Bitmap。
-    /// 手机端分享的图片常是 JPEG 但存成 .png 扩展名，固定用 PngBitmapDecoder 会解码失败导致粘贴无反应。</summary>
-    private static Bitmap BitmapFromPng(byte[] bytes)
-    {
-        using var ms = new MemoryStream(bytes);
-        var decoder = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        return BitmapFromSource(decoder.Frames[0]);
     }
 
     /// <summary>BitmapSource → Bitmap：不透明格式（JPEG 的 Bgr24）24bpp 直通跳过格式转换，透明格式（PNG）合成白底后转 Bgra32

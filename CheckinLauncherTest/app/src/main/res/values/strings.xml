@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">通勤记录</string>
+    <string name="accessibility_desc">在您主动打开办公应用时，自动跳转到其中的相关页面，减少手动查找步骤。需要此权限以读取屏幕内容并模拟点击。</string>
+</resources>

@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 前台服务后台定位（Android 10+）+ 通知权限（Android 13+） -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:theme="@style/Theme.CommuteRec">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".AddPlaceActivity"
+            android:exported="false" />
+
+        <!-- 打卡监控前台服务：App 存续期间每 1 分钟定时判断（退后台/锁屏持续） -->
+        <service
+            android:name=".CommuteService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- 系统级 Mock GPS 前台服务（开发调试用，经 adb 授权后生效） -->
+        <service
+            android:name=".MockGpsService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- 围栏共享 Provider：向 OA 定位模块暴露「当前生效地点」(bd09)，
+             在打卡助手里切换地点即可联动 OA 打卡围栏（Android 11+ 分区存储下不能用文件传递） -->
+        <provider
+            android:name=".FenceProvider"
+            android:authorities="com.tools.commuterec.sync"
+            android:exported="true" />
+
+        <!-- 无障碍服务（全自动增强预留） -->
+        <service
+            android:name=".TriggerAccessibilityService"
+            android:exported="false"
+            android:label="页面跳转辅助"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+    </application>
+
+</manifest>
