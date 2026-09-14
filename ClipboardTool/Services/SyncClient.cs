@@ -40,18 +40,67 @@ public sealed class SyncClient : IDisposable
         return TimeSpan.FromSeconds(Math.Clamp(secs, 120, 600));
     }
 
-    private readonly string _baseUrl;
+    /// <summary>镜像列表（[0]=域名走境外中继，[1]=IP 直连同后端；直连吞吐/延迟稳定得多）。
+    /// 请求网络失败/超时自动切下一镜像重试，拿到任何 HTTP 响应即认为该镜像可达并记住。</summary>
+    private readonly string[] _bases;
+    private int _baseIndex; // Interlocked 切换；WS 重连循环也读它换址
     private readonly string _token;
     private readonly string _deviceName;
     private ClientWebSocket? _ws;
     private CancellationTokenSource? _cts;
     private volatile bool _connected;
 
+    private string Base => _bases[Math.Abs(Volatile.Read(ref _baseIndex)) % _bases.Length];
+
     public SyncClient(string baseUrl, string token, string deviceName)
+        : this(new[] { baseUrl }, token, deviceName) { }
+
+    public SyncClient(IEnumerable<string> baseUrls, string token, string deviceName)
     {
-        _baseUrl = baseUrl.TrimEnd('/');
+        _bases = baseUrls.Select(b => b.TrimEnd('/')).Where(b => !string.IsNullOrEmpty(b)).Distinct().ToArray();
+        if (_bases.Length == 0) throw new ArgumentException("至少需要一个同步镜像地址", nameof(baseUrls));
         _token = token;
         _deviceName = deviceName;
+    }
+
+    /// <summary>WS 连接失败退避时调用：切到下一镜像（轮询），让断链中继不拖死重连。</summary>
+    public void RotateMirror()
+    {
+        if (_bases.Length < 2) return;
+        var next = (Math.Abs(Interlocked.Increment(ref _baseIndex)) - 1) % _bases.Length;
+        Log.Info($"同步镜像轮换 → {_bases[next]}");
+    }
+
+    /// <summary>统一 HTTP 请求：从当前镜像起逐个尝试，网络异常/超时切下一镜像；
+    /// 拿到响应（含 4xx/5xx，业务状态由调用方判定）即固定在该镜像。全部失败返回 null。</summary>
+    private async Task<HttpResponseMessage?> SendWithFallbackAsync(Func<string, HttpRequestMessage> makeReq, TimeSpan timeout)
+    {
+        Exception? last = null;
+        var start = Math.Abs(Volatile.Read(ref _baseIndex)) % _bases.Length;
+        for (var attempt = 0; attempt < _bases.Length; attempt++)
+        {
+            var idx = (start + attempt) % _bases.Length;
+            var baseUrl = _bases[idx];
+            try
+            {
+                using var cts = new CancellationTokenSource(timeout);
+                using var req = makeReq(baseUrl);
+                var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+                if (idx != start)
+                {
+                    Volatile.Write(ref _baseIndex, idx);
+                    Log.Info($"同步镜像切换: {baseUrl}（前一镜像网络失败）");
+                }
+                return resp;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                Log.Error($"同步镜像 {baseUrl} 请求失败: {ex.GetType().Name}: {ex.Message[..Math.Min(ex.Message.Length, 80)]}");
+            }
+        }
+        Log.Error($"同步全部 {_bases.Length} 个镜像请求失败: {last?.GetType().Name}");
+        return null;
     }
 
     public event Action<SyncMessage>? MessageReceived;
@@ -66,49 +115,68 @@ public sealed class SyncClient : IDisposable
         (baseUrl.StartsWith("https", StringComparison.OrdinalIgnoreCase) ? "wss" : "ws") +
         "://" + baseUrl[(baseUrl.IndexOf("://") + 3)..] + $"/ws?token={Uri.EscapeDataString(token)}";
 
-    private static async Task<(long DeviceId, string Token)?> AuthAsync(string endpoint, string baseUrl,
+    /// <summary>注册/登录：逐个镜像尝试（域名中继断链时直连 IP 仍可登录）。</summary>
+    private static async Task<(long DeviceId, string Token)?> AuthAsync(string endpoint, IEnumerable<string> baseUrls,
         string username, string password, string deviceName)
     {
-        try
+        Exception? last = null;
+        foreach (var rawBase in baseUrls)
         {
-            using var cts = new CancellationTokenSource(DefaultTimeout);
-            using var req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + endpoint)
+            var baseUrl = rawBase.TrimEnd('/');
+            try
             {
-                Content = new StringContent(JsonSerializer.Serialize(new
+                using var cts = new CancellationTokenSource(DefaultTimeout);
+                using var req = new HttpRequestMessage(HttpMethod.Post, baseUrl + endpoint)
                 {
-                    username, password, deviceName,
-                }), Encoding.UTF8, "application/json"),
-            };
-            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
-            if (resp.StatusCode != System.Net.HttpStatusCode.Created && resp.StatusCode != System.Net.HttpStatusCode.OK)
-                return null;
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            var root = doc.RootElement;
-            return (root.GetProperty("deviceId").GetInt64(), root.GetProperty("token").GetString()!);
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        username, password, deviceName,
+                    }), Encoding.UTF8, "application/json"),
+                };
+                using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+                if (resp.StatusCode != System.Net.HttpStatusCode.Created && resp.StatusCode != System.Net.HttpStatusCode.OK)
+                    continue;
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                return (root.GetProperty("deviceId").GetInt64(), root.GetProperty("token").GetString()!);
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                Log.Error($"登录镜像 {baseUrl} 失败: {ex.GetType().Name}: {ex.Message[..Math.Min(ex.Message.Length, 80)]}");
+            }
         }
-        catch (Exception)
-        {
-            return null;
-        }
+        if (last is not null)
+            Log.Error($"登录全部镜像失败: {last.GetType().Name}");
+        return null;
     }
 
-    public static Task<(long DeviceId, string Token)?> RegisterAsync(string baseUrl, string username, string password, string deviceName)
-        => AuthAsync("/api/auth/register", baseUrl, username, password, deviceName);
+    public static Task<(long DeviceId, string Token)?> RegisterAsync(IEnumerable<string> baseUrls, string username, string password, string deviceName)
+        => AuthAsync("/api/auth/register", baseUrls, username, password, deviceName);
 
+    public static Task<(long DeviceId, string Token)?> LoginAsync(IEnumerable<string> baseUrls, string username, string password, string deviceName)
+        => AuthAsync("/api/auth/login", baseUrls, username, password, deviceName);
+
+    /// <summary>单镜像重载（兼容旧调用/自建服务器用户）。</summary>
     public static Task<(long DeviceId, string Token)?> LoginAsync(string baseUrl, string username, string password, string deviceName)
-        => AuthAsync("/api/auth/login", baseUrl, username, password, deviceName);
+        => LoginAsync(new[] { baseUrl }, username, password, deviceName);
 
     public async Task<long?> UploadMediaAsync(byte[] data)
     {
         try
         {
-            using var cts = new CancellationTokenSource(UploadTimeoutFor(data.Length)); // 见 UploadTimeoutFor：中继吞吐波动极大，按体积给时间
-            using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/media")
-            {
-                Content = new ByteArrayContent(data),
-            };
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            // 见 UploadTimeoutFor：中继吞吐波动极大，按体积给时间
+            var resp = await SendWithFallbackAsync(baseUrl =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/media")
+                    {
+                        Content = new ByteArrayContent(data),
+                    };
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    return req;
+                }, UploadTimeoutFor(data.Length)).ConfigureAwait(false);
+            if (resp is null) return null;
+            using var _ = resp;
             if (resp.StatusCode != System.Net.HttpStatusCode.Created)
                 return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -129,16 +197,20 @@ public sealed class SyncClient : IDisposable
             // 媒体下载独立超时：失败快速返回交给 seq 级重试，不拖住拉取应用循环。
             // 大文件（桌面截图/视频）30s 全局默认在境外中继上不够（12:52 实测 mediaId=1161
             // 两次 TaskCanceled），按请求放宽到 90s。
-            using var cts = new CancellationTokenSource(MediaTimeout);
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/api/media/{mediaId}");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            var resp = await SendWithFallbackAsync(baseUrl =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/media/{mediaId}");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    return req;
+                }, MediaTimeout).ConfigureAwait(false);
+            if (resp is null) return null;
+            using var _ = resp;
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
             {
                 Log.Error($"媒体下载 HTTP 失败: mediaId={mediaId} status={(int)resp.StatusCode}");
                 return null;
             }
-            return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+            return await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -151,10 +223,14 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
-            using var cts = new CancellationTokenSource(DefaultTimeout);
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/api/history?since={since}");
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            var resp = await SendWithFallbackAsync(baseUrl =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/history?since={since}");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    return req;
+                }, DefaultTimeout).ConfigureAwait(false);
+            if (resp is null) return null;
+            using var _ = resp;
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
                 return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -200,22 +276,26 @@ public sealed class SyncClient : IDisposable
             text, mediaId, name, size, hash, pinned);
     }
 
-    /// <summary>建立 WS 长连接并进入读循环；断线自动退避重连直到取消。</summary>
+    /// <summary>建立 WS 长连接并进入读循环；断线自动退避重连直到取消。
+    /// 连续失败 3 次轮换镜像（域名中继断链时切 IP 直连，反之亦然）。</summary>
     public async Task ConnectAsync(CancellationToken ct)
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var delay = TimeSpan.FromSeconds(1);
+        var failCount = 0;
         while (!_cts.IsCancellationRequested)
         {
+            var currentBase = Base;
             try
             {
                 using var ws = new ClientWebSocket();
                 ws.Options.RemoteCertificateValidationCallback = (_, _, _, _) => true;
                 _ws = ws;
-                await ws.ConnectAsync(new Uri(WsUrl(_baseUrl, _token)), _cts.Token).ConfigureAwait(false);
+                await ws.ConnectAsync(new Uri(WsUrl(currentBase, _token)), _cts.Token).ConfigureAwait(false);
                 _connected = true;
+                failCount = 0;
                 delay = TimeSpan.FromSeconds(1);
-                Log.Info($"同步 WS 已连接: {_baseUrl}");
+                Log.Info($"同步 WS 已连接: {currentBase}");
                 Reconnected?.Invoke(); // 首次连接与断线重连都会触发，订阅方据此增量补拉
                 await ReadLoopAsync(ws, _cts.Token).ConfigureAwait(false);
                 Log.Info("同步 WS 读循环退出");
@@ -227,6 +307,8 @@ public sealed class SyncClient : IDisposable
             catch (Exception ex)
             {
                 Log.Info($"同步 WS 连接失败: {ex.GetType().Name} {ex.Message}，{delay.TotalSeconds:F0}s 后重试");
+                if (++failCount % 3 == 0)
+                    RotateMirror(); // 当前镜像连续 3 次连不上 → 下一轮换另一镜像试
             }
             finally
             {
@@ -322,13 +404,17 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
-            using var cts = new CancellationTokenSource(DefaultTimeout);
-            using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/message")
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json"),
-            };
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            var resp = await SendWithFallbackAsync(baseUrl =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/message")
+                    {
+                        Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                    };
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    return req;
+                }, DefaultTimeout).ConfigureAwait(false);
+            if (resp is null) return false;
+            using var _ = resp;
             return resp.StatusCode == System.Net.HttpStatusCode.OK;
         }
         catch (Exception ex)

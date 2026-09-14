@@ -88,6 +88,13 @@ public sealed class SyncService : IDisposable
         }
     }
 
+    /// <summary>登录/注册镜像序列：自建服务器 override 优先（单镜像），否则全部默认镜像
+    /// （域名中继断链时直连 IP 仍可登录，2026-09-14）。</summary>
+    private IReadOnlyList<string> LoginMirrors() =>
+        string.IsNullOrEmpty(_settings.SyncServerOverride)
+            ? DefaultMirrors
+            : new[] { _settings.SyncServerOverride };
+
     private void SetStatus(string s)
     {
         StatusText = s;
@@ -96,7 +103,7 @@ public sealed class SyncService : IDisposable
 
     public async Task<bool> LoginAsync(string username, string password, string deviceName)
     {
-        var cred = await SyncClient.LoginAsync(BaseUrl, username, password, deviceName);
+        var cred = await SyncClient.LoginAsync(LoginMirrors(), username, password, deviceName);
         if (cred is null)
         {
             SetStatus("登录失败：账号不存在或密码错误");
@@ -113,7 +120,7 @@ public sealed class SyncService : IDisposable
 
     public async Task<bool> RegisterAsync(string username, string password, string deviceName)
     {
-        var cred = await SyncClient.RegisterAsync(BaseUrl, username, password, deviceName);
+        var cred = await SyncClient.RegisterAsync(LoginMirrors(), username, password, deviceName);
         if (cred is null)
         {
             SetStatus("注册失败：无法连接服务器");
@@ -155,7 +162,7 @@ public sealed class SyncService : IDisposable
         }
         _running = true;
         _cts = new CancellationTokenSource();
-        _client = new SyncClient(BaseUrl, _settings.SyncToken, _settings.SyncDeviceName);
+        _client = new SyncClient(DefaultMirrors, _settings.SyncToken, _settings.SyncDeviceName);
         _client.MessageReceived += OnRemoteMessage;
         _client.Signaled += OnSignal; // 「WS 仅信号」定稿：signal(seq) → HTTP 增量拉取应用
         _client.Reconnected += OnReconnected;
