@@ -24,7 +24,12 @@ public sealed class SyncClient : IDisposable
             RemoteCertificateValidationCallback = (_, _, _, _) => true, // IP 直连镜像证书主机名不匹配，跳过校验
         },
     })
-    { Timeout = TimeSpan.FromSeconds(30) };
+    { Timeout = System.Threading.Timeout.InfiniteTimeSpan }; // 全局不设限（旧 30s 会掐断大媒体下载，2026-09-14 实测 mediaId=1161 TaskCanceled）；每个请求自带 cts 超时
+
+    /// <summary>普通 API 请求默认超时（历史/消息/auth 等小请求）。</summary>
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+    /// <summary>媒体上传/下载超时：境外中继慢链路 + 截图/视频级体积，90s。</summary>
+    private static readonly TimeSpan MediaTimeout = TimeSpan.FromSeconds(90);
 
     private readonly string _baseUrl;
     private readonly string _token;
@@ -57,6 +62,7 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
+            using var cts = new CancellationTokenSource(DefaultTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + endpoint)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
@@ -64,7 +70,7 @@ public sealed class SyncClient : IDisposable
                     username, password, deviceName,
                 }), Encoding.UTF8, "application/json"),
             };
-            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (resp.StatusCode != System.Net.HttpStatusCode.Created && resp.StatusCode != System.Net.HttpStatusCode.OK)
                 return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -87,12 +93,13 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
+            using var cts = new CancellationTokenSource(MediaTimeout); // 26MB 级文件在境外中继上 30s 必掐（1.5.4 起多次「上传媒体失败」即此）
             using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/media")
             {
                 Content = new ByteArrayContent(data),
             };
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (resp.StatusCode != System.Net.HttpStatusCode.Created)
                 return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -108,8 +115,10 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
-            // 媒体下载独立短超时（15s）：失败快速返回交给 seq 级重试，不拖住拉取应用循环
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            // 媒体下载独立超时：失败快速返回交给 seq 级重试，不拖住拉取应用循环。
+            // 大文件（桌面截图/视频）30s 全局默认在境外中继上不够（12:52 实测 mediaId=1161
+            // 两次 TaskCanceled），按请求放宽到 90s。
+            using var cts = new CancellationTokenSource(MediaTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/api/media/{mediaId}");
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
             using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
@@ -131,9 +140,10 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
+            using var cts = new CancellationTokenSource(DefaultTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/api/history?since={since}");
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
                 return null;
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
@@ -301,12 +311,13 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
+            using var cts = new CancellationTokenSource(DefaultTimeout);
             using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/message")
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json"),
             };
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
             return resp.StatusCode == System.Net.HttpStatusCode.OK;
         }
         catch (Exception ex)
