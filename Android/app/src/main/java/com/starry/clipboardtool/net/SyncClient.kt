@@ -45,7 +45,7 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         }
         return OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS) // 大媒体（截图/视频）经境外中继 30s 不够（2026-09-14 Windows 侧同构踩坑：mediaId 下载两次 TaskCanceled）
             .sslSocketFactory(ssl.socketFactory, trustAll)
             .hostnameVerifier { _, _ -> true }
             .pingInterval(30, TimeUnit.SECONDS)
