@@ -335,7 +335,7 @@ private fun EntryCard(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             when (entry.type) {
-                "image" -> ThumbImage(thumbBytes = entry.thumb, size = 48.dp, corner = 10.dp)
+                "image" -> ThumbImage(thumbBytes = entry.thumb, size = 48.dp, corner = 10.dp, entryId = entry.id)
                 "file" -> {
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         Text("📄", style = MaterialTheme.typography.headlineSmall)
@@ -434,7 +434,7 @@ private fun EntryMenuContent(context: android.content.Context,
         "image" -> {
             Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center) {
-                ThumbImage(thumbBytes = entry.thumb, size = 96.dp, corner = 10.dp)
+                ThumbImage(thumbBytes = entry.thumb, size = 96.dp, corner = 10.dp, entryId = entry.id)
             }
         }
         "text" -> {
@@ -497,10 +497,29 @@ private fun EntryMenuContent(context: android.content.Context,
 }
 
 /** 缩略图：后台解码 + 内存 LRU 缓存（滚动不重复解码，滑动流畅）。
- * key = thumb 字节的哈希（相同缩略图共用缓存，LazyColumn 回收后再滑回不卡）。 */
+ * key = thumb 字节的哈希（相同缩略图共用缓存，LazyColumn 回收后再滑回不卡）。
+ * thumbBytes 缺失时按需从原图生成并回填数据库（旧版本入库的分享图 thumb=null 永远显示「图」占位，
+ * 2026-09-14 用户实测踩中；启动自愈 repairTransparentImages 是同一兜底的批量版，这里覆盖单条即时场景）。 */
 @Composable
-private fun ThumbImage(thumbBytes: ByteArray?, size: androidx.compose.ui.unit.Dp, corner: androidx.compose.ui.unit.Dp) {
-    if (thumbBytes == null) {
+private fun ThumbImage(thumbBytes: ByteArray?, size: androidx.compose.ui.unit.Dp, corner: androidx.compose.ui.unit.Dp,
+                       entryId: Long = -1L) {
+    var bytes by remember(thumbBytes, entryId) { mutableStateOf(thumbBytes) }
+    if (bytes == null && entryId >= 0) {
+        // 自愈：后台按原图补缩略图（makeThumb 采样解码大图安全），成功即写库+重组显示
+        LaunchedEffect(entryId) {
+            val made = withContext(Dispatchers.IO) {
+                runCatching {
+                    val store = AppState.store
+                    val img = store.imageBytes(entryId) ?: return@runCatching null
+                    val t = store.makeThumb(img) ?: return@runCatching null
+                    store.backfillThumbById(entryId, t)
+                    t
+                }.getOrNull()
+            }
+            if (made != null) bytes = made
+        }
+    }
+    val thumbBytes = bytes ?: run {
         Box(Modifier.size(size), contentAlignment = Alignment.Center) { Text("图") }
         return
     }

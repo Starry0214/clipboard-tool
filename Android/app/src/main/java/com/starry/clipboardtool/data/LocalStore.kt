@@ -73,21 +73,40 @@ class LocalStore(context: Context) {
         }
     }
 
-    /** 新增条目，按哈希去重（图片按原图字节、其余按 type\0content）；重复则刷新时间并返回 false。 */
+    /** 新增条目，按哈希去重（图片按原图字节、其余按 type\0content）；重复则刷新时间并返回 false。
+     * 命中去重时自愈缩略图：旧版本入库的分享图片 thumb=null（当时 readShare 未生成），列表永远显示「图」占位——
+     * 再次分享同一张图即补上（2026-09-14 用户实测踩中）。 */
     fun add(e: Entry): Boolean {
         val hash = hashOf(e)
         if (exists(hash)) {
+            if (e.thumb != null) backfillThumbByHash(hash, e.thumb)
             touch(hash)
             return false
         }
         return insert(e, hash)
     }
 
-    /** 不存在才插入；已存在直接返回 false（不刷新时间）——同步补拉用，避免已存在条目被反复 touch 移顶。 */
+    /** 不存在才插入；已存在直接返回 false（不刷新时间）——同步补拉用，避免已存在条目被反复 touch 移顶。
+     * 命中去重时自愈缩略图：旧版本入库的条目可能 thumb=null（分享/接收路径当时未生成），列表永远显示「图」占位。 */
     fun addIfAbsent(e: Entry): Boolean {
         val hash = hashOf(e)
-        if (exists(hash)) return false
+        if (exists(hash)) {
+            if (e.thumb != null) backfillThumbByHash(hash, e.thumb)
+            return false
+        }
         return insert(e, hash)
+    }
+
+    /** 按 hash 给缺失缩略图的图片条目回填（仅 thumb IS NULL 时写，幂等）。 */
+    fun backfillThumbByHash(hash: String, thumb: ByteArray) {
+        db.execSQL("UPDATE entries SET thumb = ? WHERE hash = ? AND type = 'image' AND thumb IS NULL",
+            arrayOf(thumb, hash))
+    }
+
+    /** 按 id 补缩略图（UI 按需自愈用，仅 thumb IS NULL 时写）。 */
+    fun backfillThumbById(id: Long, thumb: ByteArray) {
+        db.execSQL("UPDATE entries SET thumb = ? WHERE id = ? AND thumb IS NULL",
+            arrayOf(thumb, id.toString()))
     }
 
     private fun insert(e: Entry, hash: String): Boolean {
@@ -266,6 +285,12 @@ class LocalStore(context: Context) {
         return if (f.exists()) f.readBytes() else null
     }
 
+    /** 图片扩展名判断（与 Windows ClipboardMonitor.IsImageExt / SyncService.IsImageName 一致）。 */
+    private fun isImageExt(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf("jpg", "jpeg", "png", "gif", "bmp", "webp", "tiff")
+    }
+
     /** 生成 ≤max 最长边的 PNG 缩略图；透明 PNG 先合成白色背景（列表/预览黑底显示为白）。
      * 大图（如相册 9MP+ JPEG）先 inSampleSize 预采样再解码，避免全尺寸解码 OOM/失败返回 null（列表变"图"字占位）。 */
     fun makeThumb(bytes: ByteArray, max: Int = 200): ByteArray? {
@@ -304,9 +329,11 @@ class LocalStore(context: Context) {
      * ②修复 alpha 全 0 的历史图片（Windows 端旧版同步来的剪贴板 DIB 位图 alpha 不可信）。
      * 大图全部走采样解码（makeThumb 内部），避免全尺寸解码 OOM。启动时调用一次。 */
     fun repairTransparentImages() {
-        db.rawQuery("SELECT id, type, content, thumb FROM entries WHERE type = 'image'", null).use { c ->
+        // ①②（thumb 缺失/alpha 全 0）只需扫 image；③ file 条目改判图片要扫 file——一次遍历 type IN (image,file)
+        db.rawQuery("SELECT id, type, content, thumb FROM entries WHERE type IN ('image','file')", null).use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
+                val type = c.getString(1)
                 val content = c.getString(2)
                 val hasThumb = !c.isNull(3)
                 try {
@@ -314,6 +341,19 @@ class LocalStore(context: Context) {
                     if (!f.exists()) continue
                     val bytes = f.readBytes()
                     if (bytes.isEmpty()) continue
+                    // ③ 历史误分类：file 条目实为图片（Windows 旧版把手机 clip_file 携带的图片盲按 file 入库，
+                    //    无缩略图显示「图」字占位）→ 按扩展名改判 image + 补缩略图；hash 不动（同为文件字节哈希）。
+                    //    解码失败（假图/WPS 加密媒体）保持 file 不动。与 Windows RepairFileImages 同构。
+                    if (type == "file") {
+                        if (!isImageExt(f.name)) continue
+                        val probe = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probe)
+                        if (probe.outWidth <= 0 || probe.outHeight <= 0) continue
+                        val thumb = makeThumb(bytes) ?: continue
+                        db.execSQL("UPDATE entries SET type = 'image', thumb = ? WHERE id = ?",
+                            arrayOf(thumb, id.toString()))
+                        continue
+                    }
                     // ① thumb 缺失 → 直接补（makeThumb 内部采样解码，大图安全）
                     if (!hasThumb) {
                         val thumb = makeThumb(bytes)
