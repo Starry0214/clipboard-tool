@@ -71,9 +71,13 @@ class SyncService(private val context: Context) {
     private fun baseUrl(): String =
         AppState.serverOverride.ifEmpty { mirrors.first() }
 
+    /** 登录/注册镜像序列：自建 override 单镜像，否则全部默认镜像（域名断链时直连 IP 仍可登录）。 */
+    private fun loginMirrors(): List<String> =
+        if (AppState.serverOverride.isEmpty()) mirrors else listOf(AppState.serverOverride)
+
     suspend fun login(username: String, password: String, deviceName: String): String? =
         withContext(Dispatchers.IO) {
-            val auth = SyncClient(baseUrl(), "").login(username, password, deviceName)
+            val auth = SyncClient(loginMirrors(), "").login(username, password, deviceName)
             if (auth == null) "登录失败：账号不存在或密码错误"
             else {
                 AppState.token = auth.token
@@ -86,7 +90,7 @@ class SyncService(private val context: Context) {
 
     suspend fun register(username: String, password: String, deviceName: String): String? =
         withContext(Dispatchers.IO) {
-            val auth = SyncClient(baseUrl(), "").register(username, password, deviceName)
+            val auth = SyncClient(loginMirrors(), "").register(username, password, deviceName)
             if (auth == null) "注册失败：无法连接服务器"
             else {
                 AppState.token = auth.token
@@ -128,7 +132,7 @@ class SyncService(private val context: Context) {
         onStatus("连接中…")
         // 载入上次退出/被杀遗留的待发队列（kill -9 等不会走 logout，队列仍在 prefs）
         loadPending()
-        val c = SyncClient(baseUrl(), AppState.token)
+        val c = SyncClient(if (AppState.serverOverride.isEmpty()) mirrors else listOf(AppState.serverOverride), AppState.token)
         client = c
         scope.launch {
             // 先建 WS 连接再回放历史：connect() 内部自行协程，立即返回；
