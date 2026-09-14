@@ -27,6 +27,9 @@ public sealed class SyncService : IDisposable
     private const int PollIntervalMs = 30_000;
     /// <summary>待补发标记消息队列（clear/delete/pin 均幂等可重发）：WS 断线时先入队，连接恢复后自动补发；持久化防重启丢失。</summary>
     private readonly ConcurrentQueue<string> _pendingOut = new();
+
+    /// <summary>内容条目补传队列（text/image/file 上传失败后入队），与标记队列分开防大文件阻塞标记（见 EnqueueClip）。</summary>
+    private readonly ConcurrentQueue<string> _pendingClips = new();
     /// <summary>补发串行锁：防并发 flush 双发。</summary>
     private readonly SemaphoreSlim _flushLock = new(1, 1);
     /// <summary>持久化队列写锁：Enqueue（调用线程）与 Flush（后台）并发写 settings 时串行化。</summary>
@@ -283,7 +286,10 @@ public sealed class SyncService : IDisposable
                     case "text":
                         var sent = await _client.SendClipAsync(entry.Content);
                         if (!sent)
-                            Log.Error($"同步文本发送失败（WS 未连接）: {entry.Content[..Math.Min(entry.Content.Length, 50)]}");
+                        {
+                            Log.Error($"同步文本发送失败，已入补发队列: {entry.Content[..Math.Min(entry.Content.Length, 50)]}");
+                            EnqueueClip(JsonSerializer.Serialize(new { type = "clip_text", payload = new { text = entry.Content }, entryId = entry.Id }));
+                        }
                         else
                             Log.Info($"同步文本已发送: {entry.Content.Length} 字符");
                         break;
@@ -300,34 +306,55 @@ public sealed class SyncService : IDisposable
         });
     }
 
-    private async Task UploadAndSendAsync(Entry entry)
+    private async Task<bool> UploadAndSendAsync(Entry entry, long? knownMediaId = null)
     {
         byte[] data;
-        if (entry.Type == "image")
+        try
         {
-            var full = _store.GetById(entry.Id);
-            data = full?.Image ?? await ReadAllBytesAsync(entry.Content);
+            if (entry.Type == "image")
+            {
+                var full = _store.GetById(entry.Id);
+                data = full?.Image ?? await ReadAllBytesAsync(entry.Content);
+            }
+            else
+            {
+                data = await ReadAllBytesAsync(entry.Content);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            data = await ReadAllBytesAsync(entry.Content);
+            // 本机复制文件的条目 Content=源文件路径，源文件被删/移动后无内容可传（如同步队列里的历史条目、
+            // EpointMsg 临时下载目录被清理）。重试无意义，返回 true 出队，防一条死条目永久堵住补传队列。
+            Log.Error($"同步读取文件失败，放弃补传: {entry.Type} {entry.Content} {ex.GetType().Name}");
+            return true;
+        }
+        if (data.Length == 0)
+        {
+            Log.Error($"同步文件为空，放弃补传: {entry.Type} {entry.Content}");
+            return true;
         }
         var name = Path.GetFileName(entry.Content);
         var type = entry.Type == "image" ? "clip_image" : "clip_file";
-        // 指数退避重试：1s/2s/4s/8s/16s，覆盖境外中继时通时断的窗口；每次失败都记录日志便于排查
-        long? mediaId = null;
-        for (var attempt = 0; attempt < 5 && mediaId is null; attempt++)
+        // 指数退避重试：1s/2s/4s/8s/16s，覆盖境外中继时通时断的窗口；每次失败都记录日志便于排查。
+        // 最终失败不再永久放弃（2026-09-14 实测 26MB zip 5 连败丢失）：入持久化补发队列，
+        // 重连/轮询/下次 flush 自动续传；媒体已上传过则只补 clip 消息不重传字节。
+        long? mediaId = knownMediaId;
+        if (mediaId is null)
         {
-            if (attempt > 0)
-                await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-            mediaId = await _client!.UploadMediaAsync(data);
-            if (mediaId is null)
-                Log.Error($"同步上传媒体失败(第 {attempt + 1} 次): {type} {name} {data.Length} 字节");
+            for (var attempt = 0; attempt < 5 && mediaId is null; attempt++)
+            {
+                if (attempt > 0)
+                    await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
+                mediaId = await _client!.UploadMediaAsync(data);
+                if (mediaId is null)
+                    Log.Error($"同步上传媒体失败(第 {attempt + 1} 次): {type} {name} {data.Length} 字节");
+            }
         }
         if (mediaId is null)
         {
-            Log.Error($"同步上传媒体最终失败，已放弃: {type} {name} {data.Length} 字节");
-            return;
+            EnqueueClip(ClipJson(entry));
+            Log.Error($"同步上传媒体最终失败，已入补发队列: {type} {name} {data.Length} 字节");
+            return false;
         }
         for (var attempt = 0; attempt < 5; attempt++)
         {
@@ -335,12 +362,14 @@ public sealed class SyncService : IDisposable
             if (await _client!.SendClipAsync(type, mediaId.Value, name, data.Length))
             {
                 Log.Info($"同步上传成功: {type} {name} {data.Length} 字节, mediaId={mediaId}");
-                return;
+                return true;
             }
-            Log.Error($"同步 clip_file 消息发送失败(第 {attempt + 1} 次): {type} {name}（WS 未连接，媒体已上传）");
+            Log.Error($"同步 clip_file 消息发送失败(第 {attempt + 1} 次): {type} {name}（媒体已上传）");
             await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
         }
-        Log.Error($"同步 clip_file 消息最终失败，已放弃: {type} {name}（媒体 mediaId={mediaId} 已上传，手动同步可补发）");
+        EnqueueClip(ClipJson(entry, mediaId));
+        Log.Error($"同步 clip_file 消息最终失败，已入补发队列: {type} {name}（mediaId={mediaId} 已上传，勿重传）");
+        return false;
     }
 
     private async void OnRemoteMessage(SyncMessage m)
@@ -519,7 +548,7 @@ public sealed class SyncService : IDisposable
         _store.Clear();
     }
 
-    /// <summary>待补发标记消息入队（clear/delete/pin 均幂等可安全重发），持久化并立即尝试发送（WS 在线即达）。</summary>
+    /// <summary>待补发标记消息入队（clear/delete/pin 均幂等可安全重发），持久化并立即尝试发送（HTTP 通道，在线即达）。</summary>
     private void EnqueuePending(string json)
     {
         _pendingOut.Enqueue(json);
@@ -527,20 +556,47 @@ public sealed class SyncService : IDisposable
         _ = FlushPendingAsync();
     }
 
-    /// <summary>连接恢复后补发队列（WS 在线逐条发送并出队；失败保留，连接再次恢复时继续；串行防双发）。</summary>
+    /// <summary>内容条目（text/image/file）上传失败的持久化补传队列。与标记队列分开：
+    /// 大文件补传一轮可能耗时数分钟（5 次尝试 × 90s 媒体超时），若与 delete/pin/clear 混在一条 FIFO 里，
+    /// 「彻底删除」这类小标记会被卡在队尾迟迟发不出（2026-09-14 拆分）。
+    /// 元素带 retryMediaId 时 = 媒体已传只差 clip 消息；不带 = 连媒体都没传成、按 entryId 从库里读文件重试。</summary>
+    private void EnqueueClip(string json)
+    {
+        _pendingClips.Enqueue(json);
+        SavePending();
+        _ = FlushPendingAsync();
+    }
+
+    /// <summary>内容条目（image/file）上传失败的持久化补传队列（clip_<seqless>）。与标记消息共用 PendingSync：
+    /// 元素带 payload.mediaId 时 = 媒体已传只差 clip 消息；不带 = 连媒体都没传成、按 entryId 从库里读文件重试。
+    /// （2026-09-14 实测：26MB zip 5 连败被永久放弃 → 手机永远收不到，用户报「电脑复制的文件没同步到手机」）。</summary>
+    private string ClipJson(Entry entry, long? mediaId = null)
+    {
+        var type = entry.Type == "image" ? "clip_image" : "clip_file";
+        var name = Path.GetFileName(entry.Content);
+        if (mediaId is not null)
+            return JsonSerializer.Serialize(new { type, retryMediaId = mediaId.Value, payload = new { mediaId = mediaId.Value, name, size = 0L }, entryId = entry.Id });
+        return JsonSerializer.Serialize(new { type, payload = new { mediaId = (long?)null, name, size = 0L }, entryId = entry.Id });
+    }
+
+    /// <summary>连接恢复后补发队列（HTTP 通道逐条发送并出队；失败保留，下次触发再继续；串行防双发）。
+    /// 先清空标记队列（小、快、时效强），再处理内容补传队列（大、慢）。</summary>
     private async Task FlushPendingAsync()
     {
         if (!_flushLock.Wait(0))
             return; // 已有 flush 在跑，避免双发
         try
         {
-            while (_pendingOut.TryPeek(out var json))
+            foreach (var queue in new[] { _pendingOut, _pendingClips })
             {
-                if (!_running || _client is null || !_client.Connected)
-                    return; // 未连接，保留队列等下次连接（Start/Reconnected/Enqueue 都会再触发）
-                if (await _client.SendRawAsync(json))
+                while (queue.TryPeek(out var json))
                 {
-                    if (_pendingOut.TryDequeue(out _))
+                    if (!_running || _client is null)
+                        return; // 未启动，保留队列等下次连接
+                    var sent = await FlushOneAsync(json);
+                    if (!sent)
+                        return; // 本次失败：等待下次触发再试（不反复空转）
+                    if (queue.TryDequeue(out _))
                     {
                         SavePending();
                         Log.Info("补发队列消息已发送: " + (json.Length > 80 ? json[..80] + "…" : json));
@@ -548,13 +604,53 @@ public sealed class SyncService : IDisposable
                     }
                     return;
                 }
-                return; // 本次发送失败：等待下次连接再试（WS 断线不反复空转）
             }
         }
         finally
         {
             _flushLock.Release();
         }
+    }
+
+    /// <summary>判定一条待发 JSON 是否为内容条目（clip_text/clip_image/clip_file）。</summary>
+    private static bool IsClipJson(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var t = doc.RootElement.TryGetProperty("type", out var te) ? te.GetString() : null;
+            return t is "clip_text" or "clip_image" or "clip_file";
+        }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>发送一条待发项：clip 内容条目按 entryId 从库里读最新内容重发（文本直发；图片/文件按需补传媒体），
+    /// 标记消息原样直发。条目已被删则视为无需补发（返回 true 出队）。</summary>
+    private async Task<bool> FlushOneAsync(string json)
+    {
+        long? entryId = null; long? mediaId = null; bool isClip = false; string? clipType = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("entryId", out var eid)) entryId = eid.GetInt64();
+            if (root.TryGetProperty("retryMediaId", out var rid)) mediaId = rid.GetInt64();
+            clipType = root.GetProperty("type").GetString();
+            isClip = clipType is "clip_text" or "clip_image" or "clip_file";
+        }
+        catch (JsonException) { }
+        if (isClip && entryId is not null)
+        {
+            var entry = _store.GetById(entryId.Value);
+            if (entry is null)
+                return true; // 条目已被删：出队
+            if (entry.Type == "text")
+                return await _client!.SendClipAsync(entry.Content);
+            if (entry.Type is "image" or "file")
+                return await UploadAndSendAsync(entry, knownMediaId: mediaId);
+            return true; // 类型已变（如 file→image 自愈改判不影响，仍走上面分支；兜底出队）
+        }
+        return await _client!.SendRawAsync(json);
     }
 
     /// <summary>载入持久化的待补发队列（启动时调用一次；Enqueue 前队列为空则跳过）。</summary>
@@ -564,7 +660,10 @@ public sealed class SyncService : IDisposable
             return;
         _pendingLoaded = true;
         foreach (var json in _settings.PendingSync)
-            _pendingOut.Enqueue(json);
+        {
+            if (IsClipJson(json)) _pendingClips.Enqueue(json);
+            else _pendingOut.Enqueue(json);
+        }
         if (_settings.PendingSync.Count > 0)
             Log.Info($"载入待补发消息 {_settings.PendingSync.Count} 条: " + string.Join(", ", _settings.PendingSync.Select(j => j.Length > 60 ? j[..60] + "…" : j)));
     }
@@ -578,6 +677,8 @@ public sealed class SyncService : IDisposable
             list.Clear();
             foreach (var json in _pendingOut)
                 list.Add(json);
+            foreach (var json in _pendingClips)
+                list.Add(json);
             _settings.Save();
         }
     }
@@ -586,6 +687,7 @@ public sealed class SyncService : IDisposable
     private void ClearPending()
     {
         while (_pendingOut.TryDequeue(out _)) { }
+        while (_pendingClips.TryDequeue(out _)) { }
         lock (_saveLock)
         {
             (_settings.PendingSync ??= new List<string>()).Clear();

@@ -31,6 +31,15 @@ public sealed class SyncClient : IDisposable
     /// <summary>媒体上传/下载超时：境外中继慢链路 + 截图/视频级体积，90s。</summary>
     private static readonly TimeSpan MediaTimeout = TimeSpan.FromSeconds(90);
 
+    /// <summary>媒体上传超时按体积自适应：境外 TCP 透传中继吞吐极不稳定（2026-09-14 实测同一时段
+    /// 607KB 上传 1.3s、628KB 上传 90s 仍未完，小请求 RT 9.4s），固定 90s 会让「慢但能传完」的文件
+    /// 每次都在 90s 被掐断重来，永远传不上去。按 ~4KB/s 保守下限给足时间，上限 10 分钟。</summary>
+    private static TimeSpan UploadTimeoutFor(long bytes)
+    {
+        var secs = 60 + bytes / 4096.0; // 4KB/s 保守下限 + 60s 握手余量
+        return TimeSpan.FromSeconds(Math.Clamp(secs, 120, 600));
+    }
+
     private readonly string _baseUrl;
     private readonly string _token;
     private readonly string _deviceName;
@@ -93,7 +102,7 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
-            using var cts = new CancellationTokenSource(MediaTimeout); // 26MB 级文件在境外中继上 30s 必掐（1.5.4 起多次「上传媒体失败」即此）
+            using var cts = new CancellationTokenSource(UploadTimeoutFor(data.Length)); // 见 UploadTimeoutFor：中继吞吐波动极大，按体积给时间
             using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/media")
             {
                 Content = new ByteArrayContent(data),
@@ -105,8 +114,10 @@ public sealed class SyncClient : IDisposable
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             return doc.RootElement.GetProperty("mediaId").GetInt64();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            // 旧版这里静默吞异常，日志只剩"上传媒体失败"、看不出是超时还是网络断（2026-09-14 排查耗时）
+            Log.Error($"媒体上传异常: {data.Length} 字节 {ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }
