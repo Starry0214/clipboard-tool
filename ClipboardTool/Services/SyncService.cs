@@ -131,6 +131,7 @@ public sealed class SyncService : IDisposable
         if (_client is not null)
         {
             _client.MessageReceived -= OnRemoteMessage;
+            _client.Signaled -= OnSignal;
             _client.Reconnected -= OnReconnected;
             _client.Dispose();
         }
@@ -153,6 +154,7 @@ public sealed class SyncService : IDisposable
         _cts = new CancellationTokenSource();
         _client = new SyncClient(BaseUrl, _settings.SyncToken, _settings.SyncDeviceName);
         _client.MessageReceived += OnRemoteMessage;
+        _client.Signaled += OnSignal; // 「WS 仅信号」定稿：signal(seq) → HTTP 增量拉取应用
         _client.Reconnected += OnReconnected;
         _monitor.EntryCaptured += OnLocalCaptured;
         LoadPending(); // 载入上次断线/退出遗留的待补发消息
@@ -223,6 +225,7 @@ public sealed class SyncService : IDisposable
         if (_client is not null)
         {
             _client.MessageReceived -= OnRemoteMessage;
+            _client.Signaled -= OnSignal;
             _client.Reconnected -= OnReconnected;
             _client.Dispose();
         }
@@ -231,12 +234,40 @@ public sealed class SyncService : IDisposable
         await Task.CompletedTask;
     }
 
-    /// <summary>WS 未连接时（断线/连不上）定期 HTTP 增量拉取兜底，保证消息不因 WS 不稳定而丢失。</summary>
+    /// <summary>WS 断开期间与 signal 推送不可靠时，定期 HTTP 增量拉取兜底，保证消息不丢。</summary>
     private void PollWhenDisconnected()
     {
-        if (!_running || _client is null || _client.Connected)
+        if (!_running || _client is null)
             return;
-        OnReconnected(); // 复用增量补拉逻辑（幂等，靠 seq 去重）
+        // 「WS 仅信号」定稿后不再因 WS 已连接而跳过：媒体下载移出串行锁后重复拉取代价仅为幂等去重，
+        // 30s 兜底顺带覆盖「signal 丢失/媒体重试挂起」两类漏网（seq 游标天然防重复应用）。
+        OnReconnected();
+    }
+
+    /// <summary>收到服务器 signal(seq)：走 HTTP 增量拉取应用真实内容（媒体下载不再占用 WS 通道）。
+    /// 合并触发：signal 密集到达时只跑一轮拉取（_pullPending），且与重连补拉共用互斥。</summary>
+    private int _pullPending;
+    private void OnSignal(long seq)
+    {
+        if (!_running || _client is null)
+            return;
+        Log.Info($"同步收到信号: seq={seq}");
+        System.Threading.Interlocked.Exchange(ref _pullPending, 1);
+        _ = Task.Run(async () =>
+        {
+            // 已有回放在跑则让路（其完成后会检查 _pullPending 自行续跑）
+            if (!await _replayLock.WaitAsync(0))
+                return;
+            try
+            {
+                while (System.Threading.Interlocked.Exchange(ref _pullPending, 0) == 1)
+                    await PullIncrementalAsync("signal");
+            }
+            finally
+            {
+                _replayLock.Release();
+            }
+        });
     }
 
     private void OnLocalCaptured(Entry entry)
@@ -346,62 +377,70 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    /// <summary>WS 连接/重连成功后增量补拉：拉取服务器历史并应用 seq > lastSeq 的消息，
-    /// 补上断线窗口期错过的内容（重连只等新消息，不补历史会漏）。服务器 history 按 ts 过滤，
-    /// 客户端传 seq 时返回全量，靠 seq 去重与应用幂等（Add 哈希去重 / delete 幂等）兜底。</summary>
+    /// <summary>WS 连接/重连成功后增量补拉（补上断线窗口错过的内容）+ 补发待发消息。
+    /// 与 signal 拉取/轮询共用 _replayLock；拿不到锁说明已有回放在跑，置 _pullPending 让其续跑。</summary>
     private void OnReconnected()
     {
         if (!_running || _client is null)
             return;
         _ = Task.Run(async () =>
         {
-            // 三路（启动回放/重连补拉/断线轮询）共用本方法：并发时下载同一媒体、且慢路径会把
-            // 快路径已推进的 lastSeq 拽回旧值造成重复回放——用信号量串行化，拿不到锁直接跳过（下个周期再来）。
             if (!await _replayLock.WaitAsync(0))
+            {
+                System.Threading.Interlocked.Exchange(ref _pullPending, 1);
                 return;
+            }
             try
             {
-                var history = await _client!.FetchHistoryAsync(_settings.SyncLastSeq);
-                if (history is null)
-                    return;
-                long maxSeq = _settings.SyncLastSeq;
-                foreach (var m in history)
+                do
                 {
-                    if (m.Seq > 0 && m.Seq <= _settings.SyncLastSeq)
-                        continue; // 已处理过
-                    var ok = await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
-                    if (!ok && m.Seq > 0)
-                    {
-                        var fails = _mediaFailSeqs.AddOrUpdate(m.Seq, 1, (_, n) => n + 1);
-                        if (fails < MediaFailMax)
-                        {
-                            Log.Error($"同步媒体入库失败(第 {fails} 次): seq={m.Seq}，保持 lastSeq={_settings.SyncLastSeq} 等待重试");
-                            break; // seq 有停顿：后面的消息留待下次补拉（防乱序应用 clear/delete 标记）
-                        }
-                        Log.Error($"同步媒体入库最终失败: seq={m.Seq}（服务器 media 仍在，手动同步可找回）");
-                        _mediaFailSeqs.TryRemove(m.Seq, out _);
-                    }
-                    if (m.Seq > maxSeq)
-                        maxSeq = m.Seq;
+                    await PullIncrementalAsync("reconnect");
+                    // 连接已恢复：补发入队的 clear/delete/pin 标记消息（HTTP 通道，幂等可重发）
+                    await FlushPendingAsync();
                 }
-                if (maxSeq > _settings.SyncLastSeq)
-                {
-                    _settings.SyncLastSeq = maxSeq;
-                    _settings.Save();
-                }
-                Log.Info($"同步补拉完成: 处理 {history.Count} 条, lastSeq={maxSeq}");
-                // 连接已恢复：补发断线期间入队的 clear/delete/pin 标记消息
-                await FlushPendingAsync();
-            }
-            catch (Exception ex)
-            {
-                Log.Error("同步补拉失败", ex);
+                while (System.Threading.Interlocked.Exchange(ref _pullPending, 0) == 1);
             }
             finally
             {
                 _replayLock.Release();
             }
         });
+    }
+
+    /// <summary>一次 HTTP 增量拉取并应用 seq>lastSeq 的消息。调用方必须持 _replayLock。
+    /// 媒体下载失败：不推进游标、break 留待下次 signal/轮询重试；超上限放弃并跳过防卡死。</summary>
+    private async Task PullIncrementalAsync(string reason)
+    {
+        var history = await _client!.FetchHistoryAsync(_settings.SyncLastSeq);
+        if (history is null)
+            return;
+        long maxSeq = _settings.SyncLastSeq;
+        foreach (var m in history)
+        {
+            if (m.Seq > 0 && m.Seq <= _settings.SyncLastSeq)
+                continue; // 已处理过
+            var ok = await ApplyRemote(m, isReplay: true); // delete 只来自彻底删除，任何同步都应用
+            if (!ok && m.Seq > 0)
+            {
+                var fails = _mediaFailSeqs.AddOrUpdate(m.Seq, 1, (_, n) => n + 1);
+                if (fails < MediaFailMax)
+                {
+                    Log.Error($"同步媒体入库失败(第 {fails} 次): seq={m.Seq}，保持 lastSeq={_settings.SyncLastSeq} 等待重试");
+                    break; // seq 有停顿：后面的消息留待下轮（防乱序应用 clear/delete 标记）
+                }
+                Log.Error($"同步媒体入库最终失败: seq={m.Seq}（服务器 media 仍在，手动同步可找回）");
+                _mediaFailSeqs.TryRemove(m.Seq, out _);
+            }
+            if (m.Seq > maxSeq)
+                maxSeq = m.Seq;
+        }
+        if (maxSeq > _settings.SyncLastSeq)
+        {
+            _settings.SyncLastSeq = maxSeq;
+            _settings.Save();
+        }
+        if (history.Count > 0)
+            Log.Info($"同步增量拉取({reason}): 处理 {history.Count} 条, lastSeq={maxSeq}");
     }
 
     /// <summary>手动同步服务器到本地：全量拉取（含 delete 记录）并应用——删除仅在此路径传播；本地已删条目可从服务器找回。
@@ -632,18 +671,9 @@ public sealed class SyncService : IDisposable
 
     private async Task<bool> ApplyRemoteMedia(SyncMessage m, string type)
     {
-        // 指数退避重试下载（1s/2s/4s）：境外中继抖动下单次 GET /api/media 易失败，
-        // 旧版静默 return null 直接丢消息且零日志（2026-09-13 手机图片同步丢失根因）。
-        byte[]? bytes = null;
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            if (attempt > 0)
-                await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-            bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!));
-            if (bytes is { Length: > 0 })
-                break;
-            Log.Error($"同步媒体下载失败(第 {attempt + 1} 次): {m.Type} mediaId={m.MediaId} seq={m.Seq}");
-        }
+        // 单次下载尝试（15s 独立超时）：失败不推进 lastSeq，由 signal/轮询补拉按 seq 自然重试——
+        // 「WS 仅信号」定稿（2026-09-14）后不再在持锁期间退避重试多轮，慢媒体不堵后续消息。
+        var bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!));
         if (bytes is null || bytes.Length == 0)
             return false;
         var safeName = SanitizeName(m.Name ?? (type == "image" ? "image.png" : "file.bin"));
@@ -775,6 +805,7 @@ public sealed class SyncService : IDisposable
         if (_client is not null)
         {
             _client.MessageReceived -= OnRemoteMessage;
+            _client.Signaled -= OnSignal;
             _client.Reconnected -= OnReconnected;
             _client.Dispose();
         }

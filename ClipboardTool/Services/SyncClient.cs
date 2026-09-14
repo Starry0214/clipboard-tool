@@ -32,7 +32,6 @@ public sealed class SyncClient : IDisposable
     private ClientWebSocket? _ws;
     private CancellationTokenSource? _cts;
     private volatile bool _connected;
-    private readonly object _sendLock = new();
 
     public SyncClient(string baseUrl, string token, string deviceName)
     {
@@ -42,6 +41,9 @@ public sealed class SyncClient : IDisposable
     }
 
     public event Action<SyncMessage>? MessageReceived;
+    /// <summary>WS 收到服务器 signal（新消息 seq）后触发：订阅方走 HTTP 增量拉取应用。
+    /// 「WS 仅做新数据信号，不传数据」定稿（2026-09-14）——媒体下载不再占用推送通道。</summary>
+    public event Action<long>? Signaled;
     /// <summary>WS 连接（含重连）成功后触发：订阅方可补拉断线期间错过的历史。</summary>
     public event Action? Reconnected;
     public bool Connected => _connected;
@@ -106,15 +108,17 @@ public sealed class SyncClient : IDisposable
     {
         try
         {
+            // 媒体下载独立短超时（15s）：失败快速返回交给 seq 级重试，不拖住拉取应用循环
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/api/media/{mediaId}");
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
-            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            using var resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
             {
                 Log.Error($"媒体下载 HTTP 失败: mediaId={mediaId} status={(int)resp.StatusCode}");
                 return null;
             }
-            return await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+            return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -242,7 +246,16 @@ public sealed class SyncClient : IDisposable
             try
             {
                 using var doc = JsonDocument.Parse(json);
-                MessageReceived?.Invoke(ParseMessage(doc.RootElement));
+                var root = doc.RootElement;
+                // 新服务器：只推 {"type":"signal","seq":N} → 触发 HTTP 增量拉取；
+                // 旧服务器全量消息格式（带 payload）兼容为 MessageReceived，保证升级窗口不中断。
+                if (root.TryGetProperty("type", out var tp) && tp.GetString() == "signal"
+                    && root.TryGetProperty("seq", out var sq))
+                {
+                    Signaled?.Invoke(sq.GetInt64());
+                    continue;
+                }
+                MessageReceived?.Invoke(ParseMessage(root));
             }
             catch (JsonException)
             {
@@ -252,51 +265,53 @@ public sealed class SyncClient : IDisposable
 
     public async Task<bool> SendClipAsync(string text)
     {
-        return await SendAsync(JsonSerializer.Serialize(new { type = "clip_text", payload = new { text } }));
+        return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type = "clip_text", payload = new { text } }));
     }
 
     public async Task<bool> SendClipAsync(string type, long mediaId, string name, long size)
     {
-        return await SendAsync(JsonSerializer.Serialize(new { type, payload = new { mediaId, name, size } }));
+        return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type, payload = new { mediaId, name, size } }));
     }
 
     /// <summary>发送跨端删除（hash 为内容哈希，服务器据此删消息并落 delete 记录）。失败可重试。</summary>
     public async Task<bool> SendDeleteAsync(string hash)
     {
-        return await SendAsync(JsonSerializer.Serialize(new { type = "delete", payload = new { hash } }));
+        return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type = "delete", payload = new { hash } }));
     }
 
     /// <summary>发送置顶/取消置顶（hash 为内容哈希）。失败可重试。</summary>
     public async Task<bool> SendPinAsync(string hash, bool pinned)
     {
-        return await SendAsync(JsonSerializer.Serialize(new { type = "pin", payload = new { hash, pinned } }));
+        return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type = "pin", payload = new { hash, pinned } }));
     }
 
     /// <summary>发送彻底清空标记。失败可重试。</summary>
     public async Task<bool> SendClearAsync()
     {
-        return await SendAsync(JsonSerializer.Serialize(new { type = "clear", payload = new { } }));
+        return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type = "clear", payload = new { } }));
     }
 
-    /// <summary>发送任意原始 JSON 消息（待补发队列 Flush 用，与 Send*Async 同 WS 通道）。</summary>
-    public Task<bool> SendRawAsync(string json) => SendAsync(json);
+    /// <summary>发送任意原始 JSON 消息（待补发队列 Flush 用，与 Send*Async 同 HTTP 通道）。</summary>
+    public Task<bool> SendRawAsync(string json) => SendMessageHttpAsync(json);
 
-    private async Task<bool> SendAsync(string json)
+    /// <summary>HTTP 发送通道（POST /api/message）：「WS 仅信号」定稿后消息不再依赖 WS 在线——
+    /// 境外中继把 WS 折腾断的窗口里，内容/标记消息照发不误（旧版 WS 未连接即失败入队/丢弃）。
+    /// 服务器对两种通道执行同一落库+signal 广播逻辑。</summary>
+    private async Task<bool> SendMessageHttpAsync(string json)
     {
-        var ws = _ws;
-        if (ws is null || !_connected)
-            return false;
         try
         {
-            var bytes = Encoding.UTF8.GetBytes(json);
-            lock (_sendLock)
+            using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + "/api/message")
             {
-                ws.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None).GetAwaiter().GetResult();
-            }
-            return true;
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+            using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+            return resp.StatusCode == System.Net.HttpStatusCode.OK;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            Log.Error($"消息发送异常: {ex.GetType().Name}: {ex.Message}");
             return false;
         }
     }
