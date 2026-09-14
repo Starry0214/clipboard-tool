@@ -18,6 +18,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,6 +34,8 @@ class SyncService(private val context: Context) {
     private var pollingJob: Job? = null
     /** WS 实时消息队列：单一消费者串行应用，保证 clear/media 不因并发下载产生竞态（清空后被慢消息加回）。 */
     private val wsChannel = Channel<SyncMessage>(Channel.UNLIMITED)
+    /** 「WS 仅信号」定稿：signal(seq) 队列，单一消费者合并拉取（密集 signal 只跑一轮 HTTP 增量）。 */
+    private val signalChannel = Channel<Long>(Channel.UNLIMITED)
     /** 消息应用串行锁：WS 队列消费者与回放/手动同步共用，杜绝并发改库/乱序。 */
     private val applyLock = Mutex()
     /** WS 消息消费者 Job：start 时重启，防止多次 start 出现双消费者。 */
@@ -108,6 +111,17 @@ class SyncService(private val context: Context) {
         onStatus("未登录")
     }
 
+    /** 增量拉取并应用 seq>lastSeq 的消息（signal/重连/轮询共用）；返回是否有新消息被处理。 */
+    private suspend fun pullIncremental(writeClipboard: Boolean) {
+        val c = client ?: return
+        val hist = fetchHistoryRetry(c, AppState.lastSeq) ?: return
+        hist.forEach { m ->
+            applySerialized(m, writeClipboard)
+            // 媒体下载失败：游标停在本条，停止本轮（防乱序应用后续 clear/delete），下轮 signal/轮询自然重试
+            if (m.seq > 0 && m.seq > AppState.lastSeq) return@forEach
+        }
+    }
+
     fun start() {
         if (running || AppState.token.isEmpty()) return
         running = true
@@ -127,16 +141,16 @@ class SyncService(private val context: Context) {
                 },
                 onStatus = { s -> main.post { onStatus(s) } },
                 // WS 每次握手成功（含重连）后补传待发队列——覆盖冷启动分享/飞行模式恢复/断线重连
-                onConnected = { flushPendingShares() })
+                onConnected = { flushPendingShares() },
+                // 「WS 仅信号」定稿（2026-09-14）：signal(seq) → HTTP 增量拉取（媒体下载不占推送通道）
+                onSignal = { seq ->
+                    if (!running) return@connect
+                    if (seq > 0 && seq <= AppState.lastSeq) return@connect
+                    signalChannel.trySend(seq) // 单一消费者合并处理，密集 signal 只拉一轮
+                })
             // 回放（增量拉取 seq>lastSeq，服务器已按 seq 过滤）：只入库不写剪贴板；
             // 失败快速重试（2s/4s），不再静默等到 30s 轮询——clear 等标记消息需尽早应用
-            val history = fetchHistoryRetry(c, AppState.lastSeq)
-            history?.forEach { m ->
-                applySerialized(m, writeClipboard = false)
-                // 媒体下载失败：lastSeq 未推进（本条仍停在游标处），停止本次回放——
-                // 防把后续 clear/delete 标记应用到未应用内容之前造成乱序，留待重连/轮询重试
-                if (m.seq > 0 && m.seq > AppState.lastSeq) return@forEach
-            }
+            pullIncremental(writeClipboard = false)
             main.post { onHistoryChanged() }
             // 回放完成后补传一次（WS 连接成功但 onOpen 竞态先于队列载入时兜底）
             flushPendingShares()
@@ -145,26 +159,34 @@ class SyncService(private val context: Context) {
         // 杜绝 clear/慢媒体下载竞态与重放/丢失）；start 时先 cancel 旧消费者防双消费
         consumerJob?.cancel()
         consumerJob = scope.launch {
-            for (m in wsChannel) {
-                if (!running) break
-                applySerialized(m, writeClipboard = true)
-                main.post { onHistoryChanged() }
+            while (isActive) {
+                // signal 优先：收到信号做一轮增量拉取并清空积压信号（合并触发）
+                val sig = signalChannel.tryReceive().getOrNull()
+                if (sig != null) {
+                    if (!running) break
+                    while (signalChannel.tryReceive().getOrNull() != null) { /* 合并丢弃积压 */ }
+                    pullIncremental(writeClipboard = false)
+                    main.post { onHistoryChanged() }
+                    continue
+                }
+                val m = withTimeoutOrNull(300) { wsChannel.receive() }
+                if (m != null) {
+                    if (!running) break
+                    applySerialized(m, writeClipboard = true) // 旧服务器全量消息兼容路径
+                    main.post { onHistoryChanged() }
+                } else {
+                    delay(200)
+                }
             }
         }
-        // WS 断开期间 HTTP 增量轮询兜底：境外中继对长连接不稳，WS 可能长时间连不上，
-        // 轮询保证消息不因 WS 断线而丢失（WS 恢复后实时推送接管，轮询自动跳过）
+        // HTTP 增量轮询兜底：境外中继对长连接不稳，signal 也可能丢；轮询保证消息不丢。
+        // 「WS 仅信号」定稿后不再因 WS 已连接跳过（媒体下载移出锁后重复拉取仅幂等去重）。
         pollingJob?.cancel()
         pollingJob = scope.launch {
             while (isActive) {
                 delay(30_000)
-                val cl = client ?: continue
-                if (cl.isConnected()) continue
-                val hist = cl.fetchHistory(AppState.lastSeq) ?: continue
-                hist.forEach { m ->
-                    applySerialized(m, writeClipboard = false)
-                    // 媒体下载失败：游标停在本条，停止本轮轮询（防乱序应用后续标记），下轮自然重试
-                    if (m.seq > 0 && m.seq > AppState.lastSeq) return@forEach
-                }
+                if (!running) continue
+                pullIncremental(writeClipboard = false)
                 main.post { onHistoryChanged() }
             }
         }

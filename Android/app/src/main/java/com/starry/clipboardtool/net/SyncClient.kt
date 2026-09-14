@@ -135,8 +135,9 @@ class SyncClient(private val baseUrl: String, private val token: String) {
     }.getOrNull()
 
     /** 建立 WS 长连接；断开后指数退避重连（1s→60s）直到 close()。
-     * @param onConnected WS 每次握手成功（含重连）后回调——订阅方在此补传待发队列/补拉历史。 */
-    fun connect(onMessage: (SyncMessage) -> Unit, onStatus: (String) -> Unit, onConnected: () -> Unit = {}) {
+     * @param onConnected WS 每次握手成功（含重连）后回调——订阅方在此补传待发队列/补拉历史。
+     * @param onSignal 「WS 仅信号」定稿（2026-09-14）：服务器推 {type:"signal",seq} → 订阅方走 HTTP 增量拉取。 */
+    fun connect(onMessage: (SyncMessage) -> Unit, onStatus: (String) -> Unit, onConnected: () -> Unit = {}, onSignal: (Long) -> Unit = {}) {
         running = true
         scope.launch {
             var delayMs = 1000L
@@ -150,7 +151,10 @@ class SyncClient(private val baseUrl: String, private val token: String) {
                             onConnected()
                         }
                         override fun onMessage(webSocket: WebSocket, text: String) {
-                            onMessage(parseSyncMessage(text))
+                            // 新服务器只推 signal(seq)；旧版全量消息格式兼容为 onMessage（升级窗口不断流）
+                            val o = runCatching { JSONObject(text) }.getOrNull()
+                            if (o?.optString("type") == "signal") onSignal(o.optLong("seq", 0))
+                            else if (o != null) onMessage(parseSyncMessage(text))
                         }
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                             connected = false
@@ -178,6 +182,15 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         }
     }
 
+    /** HTTP 发送通道（POST /api/message）：消息不再依赖 WS 在线；服务器对两种通道执行同一落库+signal 逻辑。 */
+    private fun sendHttp(json: String): Boolean = runCatching {
+        http.newCall(Request.Builder()
+            .url(baseUrl.trimEnd('/') + "/api/message")
+            .post(json.toRequestBody("application/json".toMediaType()))
+            .header("Authorization", "Bearer $token")
+            .build()).execute().use { it.code == 200 }
+    }.getOrDefault(false)
+
     fun sendClipText(text: String): Boolean {
         val payload = JSONObject().put("text", text)
         return send("""{"type":"clip_text","payload":$payload}""")
@@ -204,6 +217,8 @@ class SyncClient(private val baseUrl: String, private val token: String) {
     }
 
     private fun send(json: String): Boolean {
+        // 优先 HTTP（不受 WS 断连窗口影响）；HTTP 失败回退 WS 上行（旧服务器无 /api/message 时兼容）
+        if (sendHttp(json)) return true
         if (!connected) return false
         val ws = synchronized(this) { ws }
         if (ws == null) return false

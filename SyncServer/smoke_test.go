@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,23 +95,32 @@ func TestSmokeEndToEnd(t *testing.T) {
 
 	smokeWrite(t, connA, `{"type":"clip_text","payload":{"text":"hello 世界"}}`)
 	m := readMessage(t, connB)
-	if m["type"] != "clip_text" || m["payload"].(map[string]any)["text"] != "hello 世界" {
-		t.Fatalf("text forward = %v", m)
+	// WS 仅信号定稿（2026-09-14）：signal+seq，内容经 HTTP history 拉取验证
+	if m["type"] != "signal" {
+		t.Fatalf("text signal = %v", m)
 	}
-	t.Log("PASS 文本互通")
+	var histBuf bytes.Buffer
+	for _, raw := range smokeHistory(t, ts.URL, tokB) {
+		b, _ := json.Marshal(raw)
+		histBuf.Write(b)
+	}
+	if !strings.Contains(histBuf.String(), "hello") {
+		t.Fatalf("clip_text not in history after signal: %+v", smokeHistory(t, ts.URL, tokB))
+	}
+	t.Log("PASS 文本互通（signal+history）")
 
 	img := []byte("FAKEPNG-IMAGE-DATA-12345")
 	mediaID := smokeUpload(t, ts.URL, tokA, img)
 	smokeWrite(t, connA, fmt.Sprintf(`{"type":"clip_image","payload":{"mediaId":%d,"name":"a.png","size":%d}}`, mediaID, len(img)))
 	m = readMessage(t, connB)
-	if m["type"] != "clip_image" {
-		t.Fatalf("image forward = %v", m)
+	if m["type"] != "signal" {
+		t.Fatalf("image signal = %v", m)
 	}
-	got := smokeDownload(t, ts.URL, tokB, int64(m["payload"].(map[string]any)["mediaId"].(float64)))
+	got := smokeDownload(t, ts.URL, tokB, mediaID)
 	if !bytes.Equal(got, img) {
 		t.Fatalf("image mismatch: got %d bytes want %d", len(got), len(img))
 	}
-	t.Log("PASS 图片上传/转发/下载")
+	t.Log("PASS 图片上传/信号/下载")
 
 	if hist := smokeHistory(t, ts.URL, tokB); len(hist) < 2 {
 		t.Fatalf("history len = %d", len(hist))

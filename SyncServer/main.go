@@ -25,6 +25,7 @@ func NewApp(s *Store) *app {
 	a.mux.HandleFunc("POST /api/media", a.requireAuth(a.handleMediaUpload))
 	a.mux.HandleFunc("GET /api/media/{id}", a.requireAuth(a.handleMediaDownload))
 	a.mux.HandleFunc("GET /api/history", a.requireAuth(a.handleHistory))
+	a.mux.HandleFunc("POST /api/message", a.requireAuth(a.handlePostMessage))
 	a.mux.HandleFunc("GET /ws", a.handleWS)
 	return a
 }

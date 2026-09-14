@@ -10,8 +10,8 @@ android {
         applicationId = "com.starry.clipboardtool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.0.14"
+        versionCode = 16
+        versionName = "1.0.15"
     }
     buildTypes {
         release {
@@ -42,3 +42,4 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
+
