@@ -88,11 +88,40 @@ fun SettingsScreen(onBack: () -> Unit, onLogin: () -> Unit = {}, onLogout: () ->
         }
 
         SectionCard("数据") {
-            val storage = remember { AppState.store.storageUsage() }
+            var storage by remember { mutableStateOf(AppState.store.storageUsage()) }
+            var maxEntries by remember { mutableStateOf(AppState.maxEntries) }
+            var limitMenuOpen by remember { mutableStateOf(false) }
             var syncing by remember { mutableStateOf(false) }
             var syncProgress by remember { mutableStateOf(0f) }
             var syncBytes by remember { mutableStateOf("") }
             Text("存储占用：${formatSize(storage)}", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text("保留上限：$maxEntries 条（置顶除外）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f))
+                androidx.compose.foundation.layout.Box {
+                    TextButton(onClick = { limitMenuOpen = true }) { Text("调整") }
+                    androidx.compose.material3.DropdownMenu(
+                        expanded = limitMenuOpen,
+                        onDismissRequest = { limitMenuOpen = false }) {
+                        listOf(200, 500, 1000, 2000).forEach { limit ->
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("$limit 条") },
+                                onClick = {
+                                    limitMenuOpen = false
+                                    AppState.maxEntries = limit
+                                    maxEntries = limit
+                                    AppState.store.trim(limit)
+                                    storage = AppState.store.storageUsage()
+                                })
+                        }
+                    }
+                }
+            }
+            Text("超出上限时自动删除最旧的非置顶记录及其本地图片/文件副本。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
             Button(onClick = {
                 syncing = true

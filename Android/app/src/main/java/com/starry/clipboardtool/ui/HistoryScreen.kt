@@ -120,8 +120,14 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
         }
     }
 
-    val entries = remember(refresh, search, typeFilter, sourceFilter) {
-        AppState.store.query(search.ifBlank { null }, typeFilter.ifEmpty { null }, sourceFilter.ifEmpty { null })
+    var entries by remember { mutableStateOf<List<Entry>>(emptyList()) }
+    LaunchedEffect(refresh, search, typeFilter, sourceFilter) {
+        val s = search.ifBlank { null }
+        val t = typeFilter.ifEmpty { null }
+        val src = sourceFilter.ifEmpty { null }
+        entries = withContext(Dispatchers.IO) {
+            AppState.store.query(s, t, src)
+        }
     }
 
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { padding ->
@@ -544,8 +550,10 @@ private fun ThumbImage(thumbBytes: ByteArray?, size: androidx.compose.ui.unit.Dp
         Box(Modifier.size(size), contentAlignment = Alignment.Center) { Text("图") }
         return
     }
-    val key = remember(thumbBytes) { ThumbCache.keyOf(thumbBytes) }
-    var bmp by remember { mutableStateOf<android.graphics.Bitmap?>(ThumbCache.get(key)) }
+    val key = remember(entryId, thumbBytes) {
+        if (entryId >= 0) "id_${entryId}_${thumbBytes.size}" else ThumbCache.keyOf(thumbBytes)
+    }
+    var bmp by remember(key) { mutableStateOf<android.graphics.Bitmap?>(ThumbCache.get(key)) }
     LaunchedEffect(key) {
         if (bmp == null) {
             bmp = withContext(Dispatchers.IO) { ThumbCache.decode(thumbBytes, key) }

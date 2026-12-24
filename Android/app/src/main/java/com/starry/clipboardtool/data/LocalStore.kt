@@ -124,6 +124,9 @@ class LocalStore(context: Context) {
             arrayOf(thumb, id.toString()))
     }
 
+    /** 历史条目保留上限（与电脑端 MaxEntries=500 对齐；置顶条目不受上限影响）。 */
+    @Volatile var maxEntries: Int = 500
+
     private fun insert(e: Entry, hash: String): Boolean {
         val size = if (e.fileSize > 0) e.fileSize else if (e.type == "image" || e.type == "file") {
             val f = File(e.content)
@@ -132,7 +135,35 @@ class LocalStore(context: Context) {
         db.execSQL(
             "INSERT INTO entries (type, content, hash, thumb, source, created_at, file_size, sync_state) VALUES (?,?,?,?,?,?,?,?)",
             arrayOf(e.type, e.content, hash, e.thumb, e.source, e.createdAt, size, e.syncState))
+        trim()
         return true
+    }
+
+    /** 裁剪超出上限的最旧非置顶条目，并删除对应的本地图片/文件副本（置顶条目受保护）。 */
+    fun trim(max: Int = maxEntries): Int {
+        val limit = max.coerceAtLeast(1)
+        val files = mutableListOf<String>()
+        db.rawQuery(
+            """SELECT content FROM entries
+               WHERE pinned = 0 AND type IN ('image', 'file') AND id NOT IN (
+                   SELECT id FROM entries ORDER BY pinned DESC, created_at DESC LIMIT ?
+               )""",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) files += c.getString(0)
+        }
+        val stmt = db.compileStatement(
+            """DELETE FROM entries WHERE pinned = 0 AND id NOT IN (
+                   SELECT id FROM entries ORDER BY pinned DESC, created_at DESC LIMIT ?
+               )"""
+        )
+        stmt.bindLong(1, limit.toLong())
+        val deleted = stmt.executeUpdateDelete()
+        stmt.close()
+        for (p in files) {
+            try { File(p).delete() } catch (_: Exception) {}
+        }
+        return deleted
     }
 
     /** 跨端同步用内容哈希（与服务器/Windows 算法一致：文本 type\0content、图片字节）。 */
@@ -319,18 +350,23 @@ class LocalStore(context: Context) {
         while (bounds.outWidth / (sample * 2) >= max && bounds.outHeight / (sample * 2) >= max) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
-        val scale = max.toFloat() / maxOf(bmp.width, bmp.height)
-        val scaled = if (scale < 1f)
-            Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
-        else bmp
-        // 透明 PNG 缩略图合成白色背景：Compose 渲染透明位图时透明区域显示为黑底，观感错误
-        val output = if (scaled.hasAlpha())
-            compositeOnWhite(scaled)
-        else
-            scaled
-        val out = ByteArrayOutputStream()
-        output.compress(Bitmap.CompressFormat.PNG, 100, out)
-        return out.toByteArray()
+        var scaled: Bitmap? = null
+        var output: Bitmap? = null
+        return try {
+            val scale = max.toFloat() / maxOf(bmp.width, bmp.height)
+            scaled = if (scale < 1f)
+                Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
+            else bmp
+            // 透明 PNG 缩略图合成白色背景：Compose 渲染透明位图时透明区域显示为黑底，观感错误
+            output = if (scaled.hasAlpha()) compositeOnWhite(scaled) else scaled
+            val out = ByteArrayOutputStream()
+            output.compress(Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        } finally {
+            if (output != null && output !== scaled && output !== bmp) output.recycle()
+            if (scaled != null && scaled !== bmp) scaled.recycle()
+            bmp.recycle()
+        }
     }
 
     /** 在白色背景上合成位图（透明区域变白，内容保留）。 */
@@ -386,7 +422,9 @@ class LocalStore(context: Context) {
                         }
                         continue // 不透明图补完即可；透明图由 makeThumb 合成白底，无需再走 alpha 分支
                     }
-                    // ② alpha 修复（仅对已有 thumb 且像素数在安全阈值内的条目）
+                    // ② alpha 修复（仅对已有 thumb 且为可能含 alpha 的 PNG/WebP，跳过 JPEG 避免无意义全尺寸解码）
+                    val mime = probe.outMimeType
+                    if (mime != "image/png" && mime != "image/webp") continue
                     val pixels = probe.outWidth.toLong() * probe.outHeight.toLong()
                     if (pixels <= 0L || pixels > maxAlphaScanPixels) continue
                     val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue

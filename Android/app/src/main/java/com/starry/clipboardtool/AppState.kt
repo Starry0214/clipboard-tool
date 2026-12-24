@@ -28,17 +28,22 @@ class AppState : Application() {
         super.onCreate()
         instance = this
         store = LocalStore(this)
-        store.cleanupOrphanFiles() // 启动清理历史遗留孤儿图片/同步文件（快，同步）
         prefs = getSharedPreferences("sync_settings", Context.MODE_PRIVATE)
+        store.maxEntries = maxEntries
+        store.trim() // 与电脑端对齐：启动裁剪超出上限的最旧非置顶条目及本地文件副本
+        store.cleanupOrphanFiles() // 启动清理历史遗留孤儿图片/同步文件（快，同步）
         syncService = SyncService(this)
-        // 启动自愈（补缺失缩略图 + alpha 修复）放后台线程：全量遍历图片 readBytes+解码在
-        // 主线程会卡启动（107+ 张图），后台慢慢修，列表缩略图由 ThumbImage 按需补/显占位
-        Thread {
-            try {
-                store.repairTransparentImages()
-            } catch (_: OutOfMemoryError) {
-            } catch (_: Exception) {}
-        }.start()
+        // 启动自愈（补缺失缩略图 + alpha 修复）放后台线程，且成功后标记版本只全量跑一次，
+        // 避免每次冷启动重复扫描全库历史图片引发 CPU/GC 抖动
+        if (!prefs.getBoolean("repair_alpha_v1_done", false)) {
+            Thread {
+                try {
+                    store.repairTransparentImages()
+                    prefs.edit().putBoolean("repair_alpha_v1_done", true).apply()
+                } catch (_: OutOfMemoryError) {
+                } catch (_: Exception) {}
+            }.start()
+        }
         // 已登录则自动启动同步（重启后无需重新登录）
         if (token.isNotEmpty()) syncService?.start()
     }
@@ -51,6 +56,17 @@ class AppState : Application() {
 
         /** 待发队列持久化键（与旧版键名一致，避免历史残留；当前版本起由 SyncService 使用）。 */
         const val PENDING_KEY = "PendingShares"
+        const val MAX_ENTRIES_KEY = "MaxEntries"
+        const val DEFAULT_MAX_ENTRIES = 500
+
+        /** 本地历史条目保留上限（默认 500 条，置顶除外）。 */
+        var maxEntries: Int
+            get() = prefs.getInt(MAX_ENTRIES_KEY, DEFAULT_MAX_ENTRIES).coerceAtLeast(1)
+            set(value) {
+                val v = value.coerceAtLeast(1)
+                prefs.edit().putInt(MAX_ENTRIES_KEY, v).apply()
+                store.maxEntries = v
+            }
 
         /** 序列化待发队列为 JSON（kind schema：clip/delete/pin/clear）。 */
         fun encodePending(items: List<PendingItem>): String {
