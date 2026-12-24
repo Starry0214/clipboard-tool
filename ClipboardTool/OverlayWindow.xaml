@@ -240,7 +240,7 @@
                             <!-- 图片条目：缩略图 -->
                             <StackPanel Grid.Column="1" x:Name="ImagePanel" Orientation="Horizontal" Visibility="Collapsed">
                                 <Border CornerRadius="6" ClipToBounds="True" BorderBrush="#E8E8E8" BorderThickness="1">
-                                    <Image Source="{Binding, Converter={StaticResource ThumbConverter}}"
+                                    <Image Source="{Binding Converter={StaticResource ThumbConverter}}"
                                            Stretch="Uniform"
                                            SnapsToDevicePixels="True"/>
                                 </Border>
