@@ -29,6 +29,8 @@ public partial class OverlayWindow : Window
     private bool _menuOpen; // 任一右键菜单打开期间抑制"点击外部关闭"，避免点菜单项把窗口收掉
     /// <summary>来源筛选状态：""=全部、"local"=本机、"phone"=手机。</summary>
     private string _sourceFilter = "";
+    private SyncService? _subscribedSync;
+    private int _reloadPending;
 
     public OverlayWindow(ClipboardStore store, ClipboardMonitor monitor, Settings settings)
     {
@@ -69,7 +71,13 @@ public partial class OverlayWindow : Window
             _closeTimer.Start();
         };
         // 列表重新激活 → 非粘贴操作的"保持打开"状态结束，恢复失焦自动关闭
-        Activated += (_, _) => _keepOpenAfterMenu = false;
+        Activated += (_, _) =>
+        {
+            _keepOpenAfterMenu = false;
+            EnsureSyncSubscribed();
+        };
+        Closed += (_, _) => UnsubscribeSync();
+        EnsureSyncSubscribed();
         // 点击列表外部区域 → 等效 Esc 关闭（菜单打开期间点击菜单项不算外部点击）
         _mouseCatcher.OutsideClick += () =>
         {
@@ -336,6 +344,38 @@ public partial class OverlayWindow : Window
     /// <summary>用系统默认程序打开文件（数据目录内副本先复制到临时目录，防 WPS 等默认程序重存改写）。</summary>
     private static void OpenFile(string path, long entryId = 0) => FileOpener.Open(path, entryId);
 
+    private void EnsureSyncSubscribed()
+    {
+        var current = (Application.Current as App)?.SyncService;
+        if (ReferenceEquals(current, _subscribedSync))
+            return;
+        UnsubscribeSync();
+        _subscribedSync = current;
+        if (_subscribedSync is not null)
+            _subscribedSync.HistoryChanged += OnSyncHistoryChanged;
+    }
+
+    private void UnsubscribeSync()
+    {
+        if (_subscribedSync is not null)
+        {
+            _subscribedSync.HistoryChanged -= OnSyncHistoryChanged;
+            _subscribedSync = null;
+        }
+    }
+
+    private void OnSyncHistoryChanged()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _reloadPending, 1) == 1)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _reloadPending, 0);
+            if (IsVisible)
+                Reload();
+        });
+    }
+
     private void Reload()
     {
         if (HistoryList is null)
@@ -420,7 +460,7 @@ public partial class OverlayWindow : Window
             var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
             foreach (var item in cm.Items)
             {
-                if (item is MenuItem mi && mi.Header?.ToString()?.StartsWith("同步") == true)
+                if (item is MenuItem mi && mi.Tag as string == "sync")
                 {
                     mi.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
                     var isSyncing = entry.SyncState == SyncService.SyncStateSyncing;
@@ -622,6 +662,7 @@ public partial class OverlayWindow : Window
 public sealed class ThumbnailConverter : System.Windows.Data.IValueConverter
 {
     private const int MaxCache = 60;
+    // 仅在 UI（STA）线程访问，非线程安全。
     private static readonly Dictionary<string, (BitmapSource Bmp, LinkedListNode<string> Node)> Cache = new();
     private static readonly LinkedList<string> Lru = new();
 

@@ -277,27 +277,27 @@ public sealed class ClipboardStore : IDisposable
     public List<Entry> Query(string? search = null, string? type = null, string? source = null)
     {
         var list = new List<Entry>();
-        using var cmd = _conn.CreateCommand();
-        var where = new List<string>();
-        if (!string.IsNullOrWhiteSpace(search))
-        {
-            // 图片条目不参与关键词搜索（规格 S2）；转义 LIKE 通配符
-            var kw = search!.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
-            where.Add("type != 'image' AND content LIKE $kw ESCAPE '\\'");
-            cmd.Parameters.AddWithValue("$kw", $"%{kw}%");
-        }
-        if (!string.IsNullOrEmpty(type))
-        {
-            where.Add("type = $type");
-            cmd.Parameters.AddWithValue("$type", type);
-        }
-        if (!string.IsNullOrEmpty(source))
-        {
-            where.Add("source = $source");
-            cmd.Parameters.AddWithValue("$source", source);
-        }
         lock (_dbLock)
         {
+            using var cmd = _conn.CreateCommand();
+            var where = new List<string>();
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                // 图片条目不参与关键词搜索（规格 S2）；转义 LIKE 通配符
+                var kw = search!.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+                where.Add("type != 'image' AND content LIKE $kw ESCAPE '\\'");
+                cmd.Parameters.AddWithValue("$kw", $"%{kw}%");
+            }
+            if (!string.IsNullOrEmpty(type))
+            {
+                where.Add("type = $type");
+                cmd.Parameters.AddWithValue("$type", type);
+            }
+            if (!string.IsNullOrEmpty(source))
+            {
+                where.Add("source = $source");
+                cmd.Parameters.AddWithValue("$source", source);
+            }
             cmd.CommandText = where.Count == 0
                 ? "SELECT id, type, content, hash, thumb, pinned, created_at, source, file_size, sync_state FROM entries ORDER BY pinned DESC, created_at DESC"
                 : $"SELECT id, type, content, hash, thumb, pinned, created_at, source, file_size, sync_state FROM entries WHERE {string.Join(" AND ", where)} ORDER BY pinned DESC, created_at DESC";
@@ -335,11 +335,14 @@ public sealed class ClipboardStore : IDisposable
     public List<(long Id, string Content)> GetThumblessImages()
     {
         var list = new List<(long, string)>();
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "SELECT id, content FROM entries WHERE type = 'image' AND thumb IS NULL";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-            list.Add((reader.GetInt64(0), reader.GetString(1)));
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT id, content FROM entries WHERE type = 'image' AND thumb IS NULL";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                list.Add((reader.GetInt64(0), reader.GetString(1)));
+        }
         return list;
     }
 
@@ -347,11 +350,14 @@ public sealed class ClipboardStore : IDisposable
     public List<(long Id, string Content, byte[]? Thumb)> GetAllImages()
     {
         var list = new List<(long, string, byte[]?)>();
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "SELECT id, content, thumb FROM entries WHERE type = 'image'";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-            list.Add((reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : (byte[])reader[2]));
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT id, content, thumb FROM entries WHERE type = 'image'";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                list.Add((reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : (byte[])reader[2]));
+        }
         return list;
     }
 
@@ -360,14 +366,17 @@ public sealed class ClipboardStore : IDisposable
     public List<(long Id, string Content)> GetFileImageEntries()
     {
         var list = new List<(long, string)>();
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "SELECT id, content FROM entries WHERE type = 'file'";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        lock (_dbLock)
         {
-            var content = reader.GetString(1);
-            if (ClipboardMonitor.IsImageExt(content))
-                list.Add((reader.GetInt64(0), content));
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT id, content FROM entries WHERE type = 'file'";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var content = reader.GetString(1);
+                if (ClipboardMonitor.IsImageExt(content))
+                    list.Add((reader.GetInt64(0), content));
+            }
         }
         return list;
     }
@@ -376,22 +385,28 @@ public sealed class ClipboardStore : IDisposable
     /// hash 不动——两者同为文件字节哈希，跨端删除/置顶不受影响。</summary>
     public void ReclassifyAsImage(long id, string content, byte[] thumb)
     {
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "UPDATE entries SET type = 'image', content = $content, thumb = $thumb WHERE id = $id";
-        cmd.Parameters.AddWithValue("$content", content);
-        cmd.Parameters.AddWithValue("$thumb", thumb);
-        cmd.Parameters.AddWithValue("$id", id);
-        cmd.ExecuteNonQuery();
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE entries SET type = 'image', content = $content, thumb = $thumb WHERE id = $id";
+            cmd.Parameters.AddWithValue("$content", content);
+            cmd.Parameters.AddWithValue("$thumb", thumb);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>更新条目缩略图（启动自愈补生成）。</summary>
     public void UpdateThumb(long id, byte[] thumb)
     {
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "UPDATE entries SET thumb = $thumb WHERE id = $id";
-        cmd.Parameters.AddWithValue("$thumb", thumb);
-        cmd.Parameters.AddWithValue("$id", id);
-        cmd.ExecuteNonQuery();
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE entries SET thumb = $thumb WHERE id = $id";
+            cmd.Parameters.AddWithValue("$thumb", thumb);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>取含原图的完整条目（回贴用）。图片原图优先从 DB BLOB（旧数据）读取，否则从文件读取。</summary>
@@ -468,29 +483,35 @@ public sealed class ClipboardStore : IDisposable
     /// <summary>刷新条目时间戳使其移到非置顶区顶部（预览后使用，不改变置顶状态）。</summary>
     public void TouchById(long id)
     {
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "UPDATE entries SET created_at = $created WHERE id = $id";
-        cmd.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        cmd.Parameters.AddWithValue("$id", id);
-        cmd.ExecuteNonQuery();
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE entries SET created_at = $created WHERE id = $id";
+            cmd.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     public void Delete(long id)
     {
         string? file = null;
-        using (var sel = _conn.CreateCommand())
+        lock (_dbLock)
         {
-            sel.CommandText = "SELECT content FROM entries WHERE id = $id AND type IN ('image', 'file')";
-            sel.Parameters.AddWithValue("$id", id);
-            var v = sel.ExecuteScalar();
-            if (v is string s)
-                file = s;
-        }
+            using (var sel = _conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT content FROM entries WHERE id = $id AND type IN ('image', 'file')";
+                sel.Parameters.AddWithValue("$id", id);
+                var v = sel.ExecuteScalar();
+                if (v is string s)
+                    file = s;
+            }
 
-        using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM entries WHERE id = $id";
-        cmd.Parameters.AddWithValue("$id", id);
-        cmd.ExecuteNonQuery();
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM entries WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
 
         TryDeleteFile(file);
     }
@@ -592,8 +613,9 @@ public sealed class ClipboardStore : IDisposable
     public void CleanupOrphanFiles()
     {
         var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        using (var cmd = _conn.CreateCommand())
+        lock (_dbLock)
         {
+            using var cmd = _conn.CreateCommand();
             cmd.CommandText = "SELECT content FROM entries WHERE type IN ('image', 'file')";
             using var reader = cmd.ExecuteReader();
             while (reader.Read())

@@ -1,5 +1,6 @@
 package com.starry.clipboardtool.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
@@ -78,20 +79,27 @@ class LocalStore(context: Context) {
         db.execSQL("UPDATE entries SET sync_state = ? WHERE id = ?", arrayOf(state, id))
     }
 
-    /** 新增条目，按哈希去重（图片按原图字节、其余按 type\0content）；重复则刷新时间并返回 false。 */
-    fun add(e: Entry): Boolean {
+    /** 新增条目，按哈希去重（图片按原图字节、其余按 type\0content）；重复或失败返回 -1L，成功返回新 rowId。 */
+    fun add(e: Entry): Long {
         val hash = hashOf(e)
         if (exists(hash)) {
             touch(hash)
-            return false
+            return -1L
         }
         val size = if (e.fileSize > 0) e.fileSize
             else if (e.type == "image" || e.type == "file") File(e.content).let { if (it.exists()) it.length() else 0L }
             else 0L
-        db.execSQL(
-            "INSERT INTO entries (type, content, hash, thumb, source, created_at, file_size, sync_state) VALUES (?,?,?,?,?,?,?,?)",
-            arrayOf(e.type, e.content, hash, e.thumb, e.source, e.createdAt, size, e.syncState))
-        return true
+        val cv = ContentValues().apply {
+            put("type", e.type)
+            put("content", e.content)
+            put("hash", hash)
+            if (e.thumb != null) put("thumb", e.thumb) else putNull("thumb")
+            put("source", e.source)
+            put("created_at", e.createdAt)
+            put("file_size", size)
+            put("sync_state", e.syncState)
+        }
+        return db.insert("entries", null, cv)
     }
 
     /** 跨端同步用内容哈希（与服务器/Windows 算法一致：文本 type\0content、图片字节）。 */
@@ -192,8 +200,9 @@ class LocalStore(context: Context) {
     fun makeThumb(bytes: ByteArray, max: Int = 200): ByteArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sample = 1
         val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        if (longest <= 0) return null
+        var sample = 1
         while (longest / sample > max * 2) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null

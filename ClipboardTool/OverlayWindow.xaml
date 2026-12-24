@@ -212,7 +212,7 @@
                                     <Separator/>
                                     <MenuItem Header="另存为…" Click="OnSaveAs"/>
                                     <Separator x:Name="SyncMenuSep"/>
-                                    <MenuItem Header="同步到服务器" Click="OnSyncToServer"/>
+                                    <MenuItem Tag="sync" Header="同步到服务器" Click="OnSyncToServer"/>
                                 </ContextMenu>
                             </Grid.ContextMenu>
                             <Grid.ColumnDefinitions>
