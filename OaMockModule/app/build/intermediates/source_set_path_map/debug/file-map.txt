@@ -1,7 +1,0 @@
-com.tools.commutesync.app-pngs-0 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\build\generated\res\pngs\debug
-com.tools.commutesync.app-resValues-1 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\build\generated\res\resValues\debug
-com.tools.commutesync.app-packageDebugResources-2 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\build\intermediates\incremental\debug\packageDebugResources\merged.dir
-com.tools.commutesync.app-packageDebugResources-3 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\build\intermediates\incremental\debug\packageDebugResources\stripped.dir
-com.tools.commutesync.app-merged_res-4 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\build\intermediates\merged_res\debug
-com.tools.commutesync.app-debug-5 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\debug\res
-com.tools.commutesync.app-main-6 C:\Users\Starry\OneDrive\Desktop\agent周事项\剪切板工具开发\OaMockModule\app\src\main\res
