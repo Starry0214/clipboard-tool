@@ -15,4 +15,8 @@ public sealed record Entry
     public bool Pinned { get; set; }
     public long CreatedAt { get; set; }
     public string Source { get; set; } = "local"; // local | phone（同步来源）
+    /// <summary>文件/图片字节大小（用于 25 MiB 默认同步阈值判断，避免全量读盘）。</summary>
+    public long FileSize { get; set; }
+    /// <summary>同步状态："" | local_only_oversize | syncing | manual_synced。</summary>
+    public string SyncState { get; set; } = "";
 }

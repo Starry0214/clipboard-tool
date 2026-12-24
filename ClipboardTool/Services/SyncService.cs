@@ -12,6 +12,12 @@ namespace ClipboardTool;
 /// </summary>
 public sealed class SyncService : IDisposable
 {
+    /// <summary>默认自动同步媒体/文件大小上限：25 MiB。超过此大小仅存本地，需在列表页快捷菜单手动点击同步。</summary>
+    public const long AutoSyncMaxBytes = 25L * 1024 * 1024;
+    public const string SyncStateOversize = "local_only_oversize";
+    public const string SyncStateSyncing = "syncing";
+    public const string SyncStateManualSynced = "manual_synced";
+
     /// <summary>同步服务器双镜像（域名 HTTPS 优先 + IP 直连兜底，与更新服务同域名）。</summary>
     public static readonly string[] DefaultMirrors = ["https://code.starry0214.one/sync", "https://107.175.228.83:8081"];
 
@@ -53,7 +59,23 @@ public sealed class SyncService : IDisposable
     }
 
     public event Action<string>? StatusChanged;
+    public event Action? HistoryChanged;
     public bool LoggedIn => !string.IsNullOrEmpty(_settings.SyncToken);
+
+    private void NotifyHistoryChanged() => HistoryChanged?.Invoke();
+
+    /// <summary>获取图片/文件条目字节大小（优先查 FileInfo.Length，不读取文件内容）。</summary>
+    public static long GetEntryByteSize(Entry entry)
+    {
+        if (entry.Image is not null)
+            return entry.Image.Length;
+        if (!string.IsNullOrEmpty(entry.Content) && File.Exists(entry.Content))
+        {
+            try { return new FileInfo(entry.Content).Length; }
+            catch (IOException) { }
+        }
+        return entry.FileSize;
+    }
 
     /// <summary>最近一次操作的状态文本（登录/注册失败原因等）。</summary>
     public string StatusText { get; private set; } = "";
@@ -302,7 +324,17 @@ public sealed class SyncService : IDisposable
                         break;
                     case "image":
                     case "file":
-                        await UploadAndSendAsync(entry);
+                        var size = GetEntryByteSize(entry);
+                        if (size > AutoSyncMaxBytes)
+                        {
+                            _store.UpdateSyncState(entry.Id, SyncStateOversize);
+                            entry.SyncState = SyncStateOversize;
+                            entry.FileSize = size;
+                            Log.Info($"默认跳过 >25MiB 媒体自动同步: {entry.Type} {Path.GetFileName(entry.Content)} {size} 字节");
+                            NotifyHistoryChanged();
+                            break;
+                        }
+                        await UploadAndSendAsync(entry, ignoreSizeLimit: false);
                         break;
                 }
             }
@@ -313,38 +345,99 @@ public sealed class SyncService : IDisposable
         });
     }
 
-    private async Task<bool> UploadAndSendAsync(Entry entry, long? knownMediaId = null)
+    /// <summary>用户从列表快捷菜单手动点击“同步到服务器”：绕过 25 MiB 默认拦截，仅本次有效，失败不入自动补传队列。</summary>
+    public async Task<(bool Ok, string Message)> ForceSyncEntryAsync(Entry entry)
     {
-        byte[] data;
+        if (!_running || _client is null)
+            return (false, "未连接，无法同步");
+        if (entry.Type == "text")
+        {
+            var sent = await _client.SendClipAsync(entry.Content);
+            return sent ? (true, "已同步到服务器") : (false, "同步失败，请稍后重试");
+        }
+        var size = GetEntryByteSize(entry);
+        var wasOversize = size > AutoSyncMaxBytes || entry.SyncState == SyncStateOversize;
+        _store.UpdateSyncState(entry.Id, SyncStateSyncing);
+        NotifyHistoryChanged();
         try
+        {
+            var ok = await UploadAndSendAsync(entry, ignoreSizeLimit: true);
+            if (ok)
+            {
+                _store.UpdateSyncState(entry.Id, SyncStateManualSynced);
+                NotifyHistoryChanged();
+                return (true, "已同步到服务器");
+            }
+            _store.UpdateSyncState(entry.Id, wasOversize ? SyncStateOversize : "");
+            NotifyHistoryChanged();
+            return (false, "同步失败，请检查网络后重试");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("手动强制同步异常", ex);
+            _store.UpdateSyncState(entry.Id, wasOversize ? SyncStateOversize : "");
+            NotifyHistoryChanged();
+            return (false, $"同步失败：{ex.Message}");
+        }
+    }
+
+    private async Task<bool> UploadAndSendAsync(Entry entry, long? knownMediaId = null, bool ignoreSizeLimit = false)
+    {
+        var size = GetEntryByteSize(entry);
+        if (!ignoreSizeLimit && size > AutoSyncMaxBytes)
+        {
+            _store.UpdateSyncState(entry.Id, SyncStateOversize);
+            NotifyHistoryChanged();
+            Log.Info($"跳过 >25MiB 媒体自动同步/补传: {entry.Type} {Path.GetFileName(entry.Content)} {size} 字节");
+            return true; // 自动补传队列遇到历史遗留 25MB+ 条目时出队，避免后台偷跑
+        }
+
+        string? filePath = !string.IsNullOrEmpty(entry.Content) && File.Exists(entry.Content) ? entry.Content : null;
+        byte[]? memBytes = null;
+        if (filePath is null)
         {
             if (entry.Type == "image")
             {
                 var full = _store.GetById(entry.Id);
-                data = full?.Image ?? await ReadAllBytesAsync(entry.Content);
+                memBytes = full?.Image;
+                if (memBytes is null && full is not null && !string.IsNullOrEmpty(full.Content) && File.Exists(full.Content))
+                    filePath = full.Content;
             }
-            else
+            if (filePath is null && memBytes is null)
             {
-                data = await ReadAllBytesAsync(entry.Content);
+                // 源文件被删/移动后无内容可传，返回 true 出队防永久堵住补传队列
+                Log.Error($"同步读取文件失败，放弃补传: {entry.Type} {entry.Content}");
+                return true;
             }
         }
-        catch (Exception ex)
+        if (filePath is not null)
         {
-            // 本机复制文件的条目 Content=源文件路径，源文件被删/移动后无内容可传（如同步队列里的历史条目、
-            // EpointMsg 临时下载目录被清理）。重试无意义，返回 true 出队，防一条死条目永久堵住补传队列。
-            Log.Error($"同步读取文件失败，放弃补传: {entry.Type} {entry.Content} {ex.GetType().Name}");
-            return true;
+            try { size = new FileInfo(filePath).Length; }
+            catch (Exception ex)
+            {
+                Log.Error($"同步读取文件信息失败，放弃补传: {entry.Type} {filePath} {ex.GetType().Name}");
+                return true;
+            }
         }
-        if (data.Length == 0)
+        else
+        {
+            size = memBytes!.Length;
+        }
+        if (size == 0)
         {
             Log.Error($"同步文件为空，放弃补传: {entry.Type} {entry.Content}");
             return true;
         }
+        if (!ignoreSizeLimit && size > AutoSyncMaxBytes)
+        {
+            _store.UpdateSyncState(entry.Id, SyncStateOversize);
+            NotifyHistoryChanged();
+            return true;
+        }
+
         var name = Path.GetFileName(entry.Content);
         var type = entry.Type == "image" ? "clip_image" : "clip_file";
-        // 指数退避重试：1s/2s/4s/8s/16s，覆盖境外中继时通时断的窗口；每次失败都记录日志便于排查。
-        // 最终失败不再永久放弃（2026-09-14 实测 26MB zip 5 连败丢失）：入持久化补发队列，
-        // 重连/轮询/下次 flush 自动续传；媒体已上传过则只补 clip 消息不重传字节。
+        // 指数退避重试：1s/2s/4s/8s/16s；手动强制同步（ignoreSizeLimit=true）失败不回流自动补传队列。
         long? mediaId = knownMediaId;
         if (mediaId is null)
         {
@@ -352,30 +445,33 @@ public sealed class SyncService : IDisposable
             {
                 if (attempt > 0)
                     await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
-                mediaId = await _client!.UploadMediaAsync(data);
+                mediaId = filePath is not null
+                    ? await _client!.UploadMediaFileAsync(filePath, size)
+                    : await _client!.UploadMediaAsync(memBytes!);
                 if (mediaId is null)
-                    Log.Error($"同步上传媒体失败(第 {attempt + 1} 次): {type} {name} {data.Length} 字节");
+                    Log.Error($"同步上传媒体失败(第 {attempt + 1} 次): {type} {name} {size} 字节");
             }
         }
         if (mediaId is null)
         {
-            EnqueueClip(ClipJson(entry));
-            Log.Error($"同步上传媒体最终失败，已入补发队列: {type} {name} {data.Length} 字节");
+            if (!ignoreSizeLimit)
+                EnqueueClip(ClipJson(entry));
+            Log.Error($"同步上传媒体最终失败{(ignoreSizeLimit ? "（手动模式不入自动队列）" : "，已入补发队列")}: {type} {name} {size} 字节");
             return false;
         }
         for (var attempt = 0; attempt < 5; attempt++)
         {
-            // 图片/文件都用文件名（可读，避免另一端显示 UUID/哈希名）
-            if (await _client!.SendClipAsync(type, mediaId.Value, name, data.Length))
+            if (await _client!.SendClipAsync(type, mediaId.Value, name, size))
             {
-                Log.Info($"同步上传成功: {type} {name} {data.Length} 字节, mediaId={mediaId}");
+                Log.Info($"同步上传成功: {type} {name} {size} 字节, mediaId={mediaId}");
                 return true;
             }
             Log.Error($"同步 clip_file 消息发送失败(第 {attempt + 1} 次): {type} {name}（媒体已上传）");
             await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
         }
-        EnqueueClip(ClipJson(entry, mediaId));
-        Log.Error($"同步 clip_file 消息最终失败，已入补发队列: {type} {name}（mediaId={mediaId} 已上传，勿重传）");
+        if (!ignoreSizeLimit)
+            EnqueueClip(ClipJson(entry, mediaId));
+        Log.Error($"同步 clip_file 消息最终失败{(ignoreSizeLimit ? "（手动模式不入自动队列）" : "，已入补发队列")}: {type} {name}（mediaId={mediaId} 已上传，勿重传）");
         return false;
     }
 
@@ -654,7 +750,16 @@ public sealed class SyncService : IDisposable
             if (entry.Type == "text")
                 return await _client!.SendClipAsync(entry.Content);
             if (entry.Type is "image" or "file")
-                return await UploadAndSendAsync(entry, knownMediaId: mediaId);
+            {
+                if (GetEntryByteSize(entry) > AutoSyncMaxBytes)
+                {
+                    _store.UpdateSyncState(entry.Id, SyncStateOversize);
+                    NotifyHistoryChanged();
+                    Log.Info($"历史待补传条目 >25MiB，标记仅本地并出队: entryId={entry.Id}");
+                    return true;
+                }
+                return await UploadAndSendAsync(entry, knownMediaId: mediaId, ignoreSizeLimit: false);
+            }
             return true; // 类型已变（如 file→image 自愈改判不影响，仍走上面分支；兜底出队）
         }
         return await _client!.SendRawAsync(json);
@@ -726,15 +831,33 @@ public sealed class SyncService : IDisposable
             if (full?.Image is not null)
                 return Convert.ToHexString(SHA256.HashData(full.Image)).ToLowerInvariant();
             if (full is not null && !string.IsNullOrEmpty(full.Content) && File.Exists(full.Content))
-                return Convert.ToHexString(SHA256.HashData(ReadAllBytes(full.Content))).ToLowerInvariant();
+            {
+                try
+                {
+                    using var fs = new FileStream(full.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
             return null;
         }
         if (entry.Type == "file")
         {
-            // 文件按内容字节哈希（与手机端一致）：服务器 clip_file 消息不带 hash，需本地读文件计算
+            // 文件按内容字节哈希（与手机端一致）：流式计算避免大文件整份读入内存
             if (!File.Exists(entry.Content))
                 return null;
-            return Convert.ToHexString(SHA256.HashData(ReadAllBytes(entry.Content))).ToLowerInvariant();
+            try
+            {
+                using var fs = new FileStream(entry.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
         return null;
     }
@@ -782,7 +905,7 @@ public sealed class SyncService : IDisposable
     {
         // 单次下载尝试（15s 独立超时）：失败不推进 lastSeq，由 signal/轮询补拉按 seq 自然重试——
         // 「WS 仅信号」定稿（2026-09-14）后不再在持锁期间退避重试多轮，慢媒体不堵后续消息。
-        var bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!));
+        var bytes = _client is null ? null : await _client.DownloadMediaAsync(long.Parse(m.MediaId!), m.Size);
         if (bytes is null || bytes.Length == 0)
             return false;
         var safeName = SanitizeName(m.Name ?? (type == "image" ? "image.png" : "file.bin"));

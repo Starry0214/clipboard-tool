@@ -13,6 +13,8 @@ public partial class MainWindow : Window
 
     /// <summary>来源筛选状态：""=全部、"local"=本机、"phone"=手机。</summary>
     private string _sourceFilter = "";
+    private SyncService? _subscribedSync;
+    private int _refreshPending;
 
     public MainWindow(ClipboardStore store, Settings settings)
     {
@@ -51,13 +53,16 @@ public partial class MainWindow : Window
             e.Cancel = true;
             Hide();
         };
+        Closed += (_, _) => UnsubscribeSync();
         // 从任务栏/托盘重新打开时自动刷新列表（最小化恢复、遮挡后激活都覆盖）
         Activated += (_, _) =>
         {
+            EnsureSyncSubscribed();
             // 同步开关变化后重新打开主窗口时同步来源筛选显隐
             SourceFilterPanel.Visibility = _settings.SyncEnabled ? Visibility.Visible : Visibility.Collapsed;
             Refresh();
         };
+        EnsureSyncSubscribed();
         Refresh();
     }
 
@@ -167,6 +172,104 @@ public partial class MainWindow : Window
         win.ShowDialog();
         if (win.Applied && Application.Current is App app)
             app.ApplySettings();
+    }
+
+    private static Entry? ContextEntry(object sender)
+        => sender is MenuItem { Parent: ContextMenu cm } && cm.PlacementTarget is FrameworkElement fe
+            ? fe.DataContext as Entry
+            : null;
+
+    private void OnContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is ContextMenu cm && cm.PlacementTarget is FrameworkElement fe
+            && fe.DataContext is Entry entry)
+        {
+            if (cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
+                pin.Header = entry.Pinned ? "取消置顶" : "置顶";
+            var sync = (Application.Current as App)?.SyncService;
+            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
+            foreach (var item in cm.Items)
+            {
+                if (item is MenuItem mi && mi.Tag as string == "sync")
+                {
+                    mi.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                    var isSyncing = entry.SyncState == SyncService.SyncStateSyncing;
+                    mi.IsEnabled = !isSyncing;
+                    mi.Header = isSyncing ? "正在同步…" : "同步到服务器";
+                }
+                else if (item is Separator sep && sep.Name == "SyncMenuSep")
+                {
+                    sep.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
+    }
+
+    private void OnCtxPin(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        (Application.Current as App)?.SyncService?.SetPinned(entry, !entry.Pinned);
+        Refresh();
+    }
+
+    private void OnCtxDelete(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        var dlg = new DeleteDialog(entry) { Owner = this };
+        if (dlg.ShowDialog() != true)
+            return;
+        (Application.Current as App)?.SyncService?.DeleteEntry(entry, dlg.Fully);
+        Refresh();
+    }
+
+    private async void OnSyncToServer(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        var sync = (Application.Current as App)?.SyncService;
+        if (sync is null)
+        {
+            MessageBox.Show(this, "未连接同步服务。", "剪贴板助手", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var (ok, msg) = await sync.ForceSyncEntryAsync(entry);
+        Refresh();
+        MessageBox.Show(this, msg, "剪贴板助手", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    private void EnsureSyncSubscribed()
+    {
+        var current = (Application.Current as App)?.SyncService;
+        if (ReferenceEquals(current, _subscribedSync))
+            return;
+        UnsubscribeSync();
+        _subscribedSync = current;
+        if (_subscribedSync is not null)
+            _subscribedSync.HistoryChanged += OnSyncHistoryChanged;
+    }
+
+    private void UnsubscribeSync()
+    {
+        if (_subscribedSync is not null)
+        {
+            _subscribedSync.HistoryChanged -= OnSyncHistoryChanged;
+            _subscribedSync = null;
+        }
+    }
+
+    private void OnSyncHistoryChanged()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _refreshPending, 1) == 1)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _refreshPending, 0);
+            if (IsVisible)
+                Refresh();
+        });
     }
 
     private void OnRefresh(object sender, RoutedEventArgs e) => Refresh();

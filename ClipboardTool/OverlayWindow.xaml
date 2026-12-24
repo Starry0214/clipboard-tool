@@ -211,6 +211,8 @@
                                     <MenuItem Header="粘贴为纯文本" Click="OnPastePlain"/>
                                     <Separator/>
                                     <MenuItem Header="另存为…" Click="OnSaveAs"/>
+                                    <Separator x:Name="SyncMenuSep"/>
+                                    <MenuItem Tag="sync" Header="同步到服务器" Click="OnSyncToServer"/>
                                 </ContextMenu>
                             </Grid.ContextMenu>
                             <Grid.ColumnDefinitions>
@@ -226,14 +228,19 @@
                                 </Border>
                                 <Border x:Name="PinBadge" Visibility="Collapsed"
                                         Background="#E8F0FE" CornerRadius="4" Padding="4,2"
-                                        VerticalAlignment="Center">
+                                        Margin="0,0,4,0" VerticalAlignment="Center">
                                     <TextBlock Text="置顶" FontSize="10" Foreground="#0078D4" FontWeight="SemiBold"/>
+                                </Border>
+                                <Border x:Name="OversizeBadge" Visibility="Collapsed"
+                                        Background="#FDECEC" CornerRadius="4" Padding="4,2"
+                                        VerticalAlignment="Center">
+                                    <TextBlock Text="&gt;25MB 仅本地" FontSize="10" Foreground="#B42318" FontWeight="SemiBold"/>
                                 </Border>
                             </StackPanel>
                             <!-- 图片条目：缩略图 -->
                             <StackPanel Grid.Column="1" x:Name="ImagePanel" Orientation="Horizontal" Visibility="Collapsed">
                                 <Border CornerRadius="6" ClipToBounds="True" BorderBrush="#E8E8E8" BorderThickness="1">
-                                    <Image Source="{Binding Thumb, Converter={StaticResource ThumbConverter}}"
+                                    <Image Source="{Binding Converter={StaticResource ThumbConverter}}"
                                            Stretch="Uniform"
                                            SnapsToDevicePixels="True"/>
                                 </Border>
@@ -287,6 +294,9 @@
                             </DataTrigger>
                             <DataTrigger Binding="{Binding Source}" Value="phone">
                                 <Setter TargetName="SourceBadge" Property="Visibility" Value="Visible"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding SyncState}" Value="local_only_oversize">
+                                <Setter TargetName="OversizeBadge" Property="Visibility" Value="Visible"/>
                             </DataTrigger>
                         </DataTemplate.Triggers>
                     </DataTemplate>

@@ -29,6 +29,8 @@ public partial class OverlayWindow : Window
     private bool _menuOpen; // 任一右键菜单打开期间抑制"点击外部关闭"，避免点菜单项把窗口收掉
     /// <summary>来源筛选状态：""=全部、"local"=本机、"phone"=手机。</summary>
     private string _sourceFilter = "";
+    private SyncService? _subscribedSync;
+    private int _reloadPending;
 
     public OverlayWindow(ClipboardStore store, ClipboardMonitor monitor, Settings settings)
     {
@@ -69,7 +71,13 @@ public partial class OverlayWindow : Window
             _closeTimer.Start();
         };
         // 列表重新激活 → 非粘贴操作的"保持打开"状态结束，恢复失焦自动关闭
-        Activated += (_, _) => _keepOpenAfterMenu = false;
+        Activated += (_, _) =>
+        {
+            _keepOpenAfterMenu = false;
+            EnsureSyncSubscribed();
+        };
+        Closed += (_, _) => UnsubscribeSync();
+        EnsureSyncSubscribed();
         // 点击列表外部区域 → 等效 Esc 关闭（菜单打开期间点击菜单项不算外部点击）
         _mouseCatcher.OutsideClick += () =>
         {
@@ -336,6 +344,38 @@ public partial class OverlayWindow : Window
     /// <summary>用系统默认程序打开文件（数据目录内副本先复制到临时目录，防 WPS 等默认程序重存改写）。</summary>
     private static void OpenFile(string path, long entryId = 0) => FileOpener.Open(path, entryId);
 
+    private void EnsureSyncSubscribed()
+    {
+        var current = (Application.Current as App)?.SyncService;
+        if (ReferenceEquals(current, _subscribedSync))
+            return;
+        UnsubscribeSync();
+        _subscribedSync = current;
+        if (_subscribedSync is not null)
+            _subscribedSync.HistoryChanged += OnSyncHistoryChanged;
+    }
+
+    private void UnsubscribeSync()
+    {
+        if (_subscribedSync is not null)
+        {
+            _subscribedSync.HistoryChanged -= OnSyncHistoryChanged;
+            _subscribedSync = null;
+        }
+    }
+
+    private void OnSyncHistoryChanged()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _reloadPending, 1) == 1)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _reloadPending, 0);
+            if (IsVisible)
+                Reload();
+        });
+    }
+
     private void Reload()
     {
         if (HistoryList is null)
@@ -412,8 +452,27 @@ public partial class OverlayWindow : Window
         _closeTimer.Stop();
         _menuOpen = true;
         if (sender is ContextMenu cm && cm.PlacementTarget is FrameworkElement fe
-            && fe.DataContext is Entry entry && cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
-            pin.Header = entry.Pinned ? "取消置顶" : "置顶";
+            && fe.DataContext is Entry entry)
+        {
+            if (cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
+                pin.Header = entry.Pinned ? "取消置顶" : "置顶";
+            var sync = (Application.Current as App)?.SyncService;
+            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
+            foreach (var item in cm.Items)
+            {
+                if (item is MenuItem mi && mi.Tag as string == "sync")
+                {
+                    mi.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                    var isSyncing = entry.SyncState == SyncService.SyncStateSyncing;
+                    mi.IsEnabled = !isSyncing;
+                    mi.Header = isSyncing ? "正在同步…" : "同步到服务器";
+                }
+                else if (item is Separator sep && sep.Name == "SyncMenuSep")
+                {
+                    sep.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
     }
 
     private bool _keepOpenAfterMenu; // 右键非粘贴操作后保持列表打开（粘贴已主动关闭）
@@ -496,6 +555,23 @@ public partial class OverlayWindow : Window
         // 强制纯文本：文本=内容、文件=路径、图片=尺寸信息
         Paster.Paste(_monitor, full, plainTextOnly: true);
         RequestHide();
+    }
+
+    private async void OnSyncToServer(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        _keepOpenAfterMenu = true;
+        var sync = (Application.Current as App)?.SyncService;
+        if (sync is null)
+        {
+            MessageBox.Show(this, "未连接同步服务。", "剪贴板助手", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var (ok, msg) = await sync.ForceSyncEntryAsync(entry);
+        Reload();
+        MessageBox.Show(this, msg, "剪贴板助手", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
     /// <summary>另存为：文本写入 .txt、图片/文件复制原文件到指定位置（图片默认扩展名按真实格式）。</summary>
@@ -582,34 +658,52 @@ public partial class OverlayWindow : Window
     }
 }
 
-/// <summary>byte[] PNG → BitmapSource，有界缓存（LRU，上限 60，冻结对象可完整回收）。</summary>
+/// <summary>Entry（或 byte[] PNG 兜底）→ BitmapSource，真 LRU 有界缓存（上限 60）。优先用 entry.Hash/Id 作 key，避免 UI 线程重复计算 SHA-256。</summary>
 public sealed class ThumbnailConverter : System.Windows.Data.IValueConverter
 {
-    // 列表可见条目约 15-20 条，60 上限足够滚动余量；超出按插入顺序淘汰最旧，
-    // 避免缓存随截图总数无限增长（截图多时内存不会持续扩大）
     private const int MaxCache = 60;
-    private static readonly Dictionary<string, BitmapSource> Cache = new();
+    // 仅在 UI（STA）线程访问，非线程安全。
+    private static readonly Dictionary<string, (BitmapSource Bmp, LinkedListNode<string> Node)> Cache = new();
+    private static readonly LinkedList<string> Lru = new();
 
     public object Convert(object? value, Type targetType, object? parameter, System.Globalization.CultureInfo culture)
     {
-        if (value is not byte[] png)
+        byte[]? png;
+        string key;
+        if (value is Entry entry)
+        {
+            png = entry.Thumb;
+            if (png is null)
+                return DependencyProperty.UnsetValue;
+            key = !string.IsNullOrEmpty(entry.Hash) ? entry.Hash : $"id:{entry.Id}";
+        }
+        else if (value is byte[] raw)
+        {
+            png = raw;
+            key = $"len:{raw.Length}:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(raw)}";
+        }
+        else
+        {
             return DependencyProperty.UnsetValue;
-        // 缩略图 BLOB 相同则内容哈希相同（PNG 头/IHDR 前缀对同尺寸图相同，不能用前缀做 key）
-        var key = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(png));
-        if (Cache.TryGetValue(key, out var cached))
-            return cached;
+        }
+        if (Cache.TryGetValue(key, out var hit))
+        {
+            Lru.Remove(hit.Node);
+            Lru.AddLast(hit.Node);
+            return hit.Bmp;
+        }
         using var ms = new MemoryStream(png);
         var decoder = new PngBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var bmp = decoder.Frames[0];
         if (bmp.CanFreeze)
-            bmp.Freeze(); // 冻结后 WPF 可释放中间像素，缓存对象可被 GC 完整回收
-        if (Cache.Count >= MaxCache)
+            bmp.Freeze();
+        if (Cache.Count >= MaxCache && Lru.First is { } oldest)
         {
-            // Dictionary 保持插入顺序，淘汰最先插入的条目
-            var oldest = Cache.Keys.First();
-            Cache.Remove(oldest);
+            Lru.RemoveFirst();
+            Cache.Remove(oldest.Value);
         }
-        Cache[key] = bmp;
+        var node = Lru.AddLast(key);
+        Cache[key] = (bmp, node);
         return bmp;
     }
 

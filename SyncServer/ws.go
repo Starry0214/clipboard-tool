@@ -129,15 +129,15 @@ func (c *conn) readLoop(a *app) {
 				continue
 			}
 			// delete 记录落库（带 seq）：客户端手动同步时可拉到并应用；自动推送不应用删除
-			if _, err := a.store.InsertMessage(c.userID, c.deviceID, "delete", in.Payload); err != nil {
+			mid, err := a.store.InsertMessage(c.userID, c.deviceID, "delete", in.Payload)
+			if err != nil {
 				log.Printf("insert delete message: %v", err)
 				continue
 			}
-			msgs, err := a.store.MessagesSince(c.userID, 0)
-			if err != nil || len(msgs) == 0 {
+			last, err := a.store.MessageByID(mid)
+			if err != nil {
 				continue
 			}
-			last := msgs[len(msgs)-1]
 			out, _ := json.Marshal(map[string]any{
 				"type":           "delete",
 				"originDeviceId": c.deviceID,
@@ -148,15 +148,15 @@ func (c *conn) readLoop(a *app) {
 			a.hub.broadcast(c.userID, c.deviceID, out)
 			continue
 		}
-		if _, err := a.store.InsertMessage(c.userID, c.deviceID, in.Type, in.Payload); err != nil {
+		mid, err := a.store.InsertMessage(c.userID, c.deviceID, in.Type, in.Payload)
+		if err != nil {
 			log.Printf("insert message: %v", err)
 			continue
 		}
-		msgs, err := a.store.MessagesSince(c.userID, 0)
-		if err != nil || len(msgs) == 0 {
+		last, err := a.store.MessageByID(mid)
+		if err != nil {
 			continue
 		}
-		last := msgs[len(msgs)-1]
 		out, _ := json.Marshal(map[string]any{
 			"type":           last.Type,
 			"originDeviceId": last.OriginDeviceID,
