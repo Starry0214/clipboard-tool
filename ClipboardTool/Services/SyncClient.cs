@@ -256,6 +256,62 @@ public sealed class SyncClient : IDisposable
         }
     }
 
+    /// <summary>流式下载媒体到文件：手动同步大文件组时边收边写盘，避免整份缓冲 byte[] 造成内存峰值/OOM。
+    /// 先写同目录 .part 临时文件，完整成功后以不覆盖方式改名到目标；失败/超时/异常清理临时文件，不留半成品。</summary>
+    public async Task<bool> DownloadMediaToFileAsync(long mediaId, string destinationPath, long expectedSize = 0)
+    {
+        var tempPath = destinationPath + ".part-" + Guid.NewGuid().ToString("N");
+        Exception? last = null;
+        try
+        {
+            var start = Math.Abs(Volatile.Read(ref _baseIndex)) % _bases.Length;
+            for (var attempt = 0; attempt < _bases.Length; attempt++)
+            {
+                var idx = (start + attempt) % _bases.Length;
+                var baseUrl = _bases[idx];
+                try
+                {
+                    // 超时令牌覆盖整个请求体复制过程（ResponseHeadersRead 返回后仍保持有效）
+                    using var cts = new CancellationTokenSource(DownloadTimeoutFor(expectedSize));
+                    using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/media/{mediaId}");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                    if (idx != start)
+                    {
+                        Volatile.Write(ref _baseIndex, idx);
+                        Log.Info($"同步镜像切换: {baseUrl}（前一镜像网络失败）");
+                    }
+                    if (resp.StatusCode != System.Net.HttpStatusCode.OK)
+                    {
+                        Log.Error($"媒体流式下载 HTTP 失败: mediaId={mediaId} status={(int)resp.StatusCode}");
+                        return false;
+                    }
+                    await using (var src = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
+                    await using (var dst = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    {
+                        await src.CopyToAsync(dst, cts.Token).ConfigureAwait(false);
+                        await dst.FlushAsync(cts.Token).ConfigureAwait(false);
+                    }
+                    // 流已关闭后再改名；目标在下载期间被占用时抛异常，保留原文件并走失败重试
+                    File.Move(tempPath, destinationPath, overwrite: false);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    Log.Error($"同步镜像 {baseUrl} 媒体流式下载失败: mediaId={mediaId} {ex.GetType().Name}: {ex.Message[..Math.Min(ex.Message.Length, 80)]}");
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (Exception) { }
+                }
+            }
+            Log.Error($"媒体流式下载全部 {_bases.Length} 个镜像失败: mediaId={mediaId}: {last?.GetType().Name}");
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (Exception) { }
+        }
+    }
+
     public async Task<List<SyncMessage>?> FetchHistoryAsync(long since = 0)
     {
         try

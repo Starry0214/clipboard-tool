@@ -222,6 +222,11 @@
                                 <Setter TargetName="TextLine" Property="Visibility" Value="Collapsed"/>
                                 <Setter TargetName="ImagePanel" Property="Visibility" Value="Collapsed"/>
                             </DataTrigger>
+                            <DataTrigger Binding="{Binding Type}" Value="files">
+                                <Setter TargetName="FilePanel" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="TextLine" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="ImagePanel" Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
                             <DataTrigger Binding="{Binding Pinned}" Value="True">
                                 <Setter TargetName="PinBadge" Property="Visibility" Value="Visible"/>
                             </DataTrigger>

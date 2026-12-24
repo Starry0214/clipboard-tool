@@ -5,6 +5,9 @@ using Microsoft.Data.Sqlite;
 
 namespace ClipboardTool;
 
+/// <summary>入库结果：Added=新增；Duplicate=同内容已存在（已移顶/来源升级）；Failed=哈希计算失败（文件不可读等）。</summary>
+public enum ClipboardAddResult { Added, Duplicate, Failed }
+
 /// <summary>SQLite 持久化：写入、查询、裁剪、置顶保护。内部以 _dbLock 串行化访问，可安全跨线程调用。</summary>
 public sealed class ClipboardStore : IDisposable
 {
@@ -141,19 +144,25 @@ public sealed class ClipboardStore : IDisposable
     }
 
     /// <summary>本机捕获入库。按内容哈希去重（文本/文件按内容、图片按像素字节），重复则刷新时间并移顶。返回是否新增（去重时返回 false）。</summary>
-    public bool Add(Entry e) => AddCore(e, upgradeSourceOnDedup: false);
+    public bool Add(Entry e) => AddCore(e, upgradeSourceOnDedup: false) == ClipboardAddResult.Added;
 
     /// <summary>同步远端条目入库。与 Add 相同，但命中已有同内容条目（去重）时把来源升级为 phone——
     /// 2026-09-20 修复：本机先复制、手机端再回传同内容时，旧逻辑只 Touch 并丢弃远端来源，
     /// 列表上完全看不出这条是手机同步过来的（实测手机端 47 条内容里 12 条命中此路径、全部没有「手机」标记）。
     /// 单向 local→phone，不会把已标 phone 的条目降回 local。</summary>
-    public bool AddRemote(Entry e) => AddCore(e, upgradeSourceOnDedup: true);
+    public bool AddRemote(Entry e) => AddCore(e, upgradeSourceOnDedup: true) == ClipboardAddResult.Added;
 
-    private bool AddCore(Entry e, bool upgradeSourceOnDedup)
+    /// <summary>本机入库并区分“重复去重”与“失败”，避免调用方在失败后重复计算整组哈希或把失败误判为去重。</summary>
+    public ClipboardAddResult AddDetailed(Entry e) => AddCore(e, upgradeSourceOnDedup: false);
+
+    /// <summary>远端入库并区分新增、重复（已升级来源）与失败，供同步接收判断是否推进 lastSeq。</summary>
+    public ClipboardAddResult AddRemoteDetailed(Entry e) => AddCore(e, upgradeSourceOnDedup: true);
+
+    private ClipboardAddResult AddCore(Entry e, bool upgradeSourceOnDedup)
     {
         var hash = ComputeHash(e);
         if (hash is null)
-            return false; // 文件不可读：不建坏条目（不降级路径哈希）
+            return ClipboardAddResult.Failed; // 文件不可读：不建坏条目（不降级路径哈希）
         var fileSize = e.FileSize;
         if (fileSize <= 0 && e.Type is "file" or "image" or "files")
         {
@@ -181,7 +190,7 @@ public sealed class ClipboardStore : IDisposable
                 Touch(hash);
                 if (upgradeSourceOnDedup && e.Source == "phone")
                     SetSourceByHashCore(hash, "phone");
-                return false;
+                return ClipboardAddResult.Duplicate;
             }
 
             using var cmd = _conn.CreateCommand();
@@ -203,7 +212,7 @@ public sealed class ClipboardStore : IDisposable
             e.Id = Convert.ToInt64(cmd.ExecuteScalar());
 
             TrimCore();
-            return true;
+            return ClipboardAddResult.Added;
         }
     }
 
@@ -300,6 +309,19 @@ public sealed class ClipboardStore : IDisposable
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = "UPDATE entries SET sync_state = $state WHERE id = $id";
             cmd.Parameters.AddWithValue("$state", state ?? "");
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>更新入库内容哈希（多文件组上传成功后，按实际已上传字节刷新组哈希，保证后续删除/置顶与远端一致）。</summary>
+    public void UpdateHash(long id, string hash)
+    {
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE entries SET hash = $hash WHERE id = $id";
+            cmd.Parameters.AddWithValue("$hash", hash);
             cmd.Parameters.AddWithValue("$id", id);
             cmd.ExecuteNonQuery();
         }
@@ -440,7 +462,8 @@ public sealed class ClipboardStore : IDisposable
     }
 
     /// <summary>查询图片扩展名的文件条目（历史误分类自愈用）：返回 (id, content 源路径)。
-    /// 1.4.12 前本机复制图片文件（资源管理器/微信/EpointMsg 只带 FileDrop 无位图）会误归 file。</summary>
+    /// 1.4.12 前本机复制图片文件（资源管理器/微信/EpointMsg 只带 FileDrop 无位图）会误归 file。
+    /// 仅返回单一路径的 file 条目；files 多文件组 content 是 JSON 数组，不参与该单图改判。</summary>
     public List<(long Id, string Content)> GetFileImageEntries()
     {
         var list = new List<(long, string)>();
@@ -699,18 +722,26 @@ public sealed class ClipboardStore : IDisposable
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
                 foreach (var path in ParseFilePaths(reader.GetString(0), reader.GetString(1)))
-                    referenced.Add(path);
+                {
+                    try { referenced.Add(Path.GetFullPath(path)); }
+                    catch (Exception) { }
+                }
         }
         foreach (var dir in new[] { _imagesDir, Path.Combine(Path.GetDirectoryName(_imagesDir)!, "files") })
         {
             if (!Directory.Exists(dir))
                 continue;
             foreach (var f in Directory.EnumerateFiles(dir))
-                if (!referenced.Contains(f))
+            {
+                string full;
+                try { full = Path.GetFullPath(f); }
+                catch (Exception) { continue; }
+                if (!referenced.Contains(full))
                 {
-                    try { File.Delete(f); }
+                    try { File.Delete(full); }
                     catch (IOException) { }
                 }
+            }
         }
     }
 

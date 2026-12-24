@@ -288,7 +288,7 @@ func TestInsertMessageClipFilesHash(t *testing.T) {
 	uid, _ := s.CreateUser("alice", "hash1")
 	did, _ := s.CreateDevice(uid, "phone", "th1")
 
-	// clip_files：payload.groupHash 原样写入 messages.hash
+	// clip_files：payload.groupHash 写入 messages.hash
 	groupHash := strings.Repeat("a", 64)
 	payload := []byte(`{"groupHash":"` + groupHash + `","totalSize":123,"items":[{"mediaId":1,"name":"a.pdf","size":100,"hash":"h1"},{"mediaId":2,"name":"b.pdf","size":23,"hash":"h2"}]}`)
 	id, err := s.InsertMessage(uid, did, "clip_files", payload)
@@ -301,6 +301,20 @@ func TestInsertMessageClipFilesHash(t *testing.T) {
 	}
 	if !got.Valid || got.String != groupHash {
 		t.Fatalf("clip_files hash = %+v, want %q", got, groupHash)
+	}
+
+	// 大写 hex 归一化为小写，保证与 delete/pin 的小写 hash 在 SQLite BINARY 规则下可匹配
+	upperHash := "AABBCCDD" + strings.Repeat("E", 56)
+	upperID, err := s.InsertMessage(uid, did, "clip_files", []byte(`{"groupHash":"`+upperHash+`","items":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var normalized sql.NullString
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE id = ?`, upperID).Scan(&normalized); err != nil {
+		t.Fatal(err)
+	}
+	if !normalized.Valid || normalized.String != strings.ToLower(upperHash) {
+		t.Fatalf("uppercase groupHash normalized = %+v, want %q", normalized, strings.ToLower(upperHash))
 	}
 
 	// groupHash 为空 / 缺字段 / 非法 JSON：hash 保持 NULL（不伪造哈希）

@@ -318,7 +318,8 @@ public sealed class ClipboardMonitor
             return;
         }
 
-        // 多文件组重试：整组重新入库（任一文件仍不可读时 ComputeHash 返回 null，不生成坏条目）
+        // 多文件组重试：整组只尝试入库一次，用三态结果区分新增/重复/失败；
+        // 避免命中去重时在 UI 线程再次计算整组 SHA-256，也避免把失败误判为重复。
         var groupEntry = new Entry
         {
             Type = "files",
@@ -326,26 +327,22 @@ public sealed class ClipboardMonitor
             FileSize = SumFileSizes(paths),
             CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
         };
-        if (_store.Add(groupEntry))
+        switch (_store.AddDetailed(groupEntry))
         {
-            _retryPaths = null;
-            EntryCaptured?.Invoke(groupEntry);
-            Log.Info($"捕获多文件（重试成功，{paths.Length}个）: {Path.GetFileName(paths[0])} 等");
-            return;
-        }
-        if (paths.All(p => File.Exists(p) && IsFileReadable(p)))
-        {
-            // 全部可读却未新增：可能是刚解锁（再入库一次），否则即为命中去重（Add 已移顶），不再重试
-            if (_store.Add(groupEntry))
+            case ClipboardAddResult.Added:
             {
                 _retryPaths = null;
                 EntryCaptured?.Invoke(groupEntry);
                 Log.Info($"捕获多文件（重试成功，{paths.Length}个）: {Path.GetFileName(paths[0])} 等");
                 return;
             }
-            _retryPaths = null;
-            Log.Info($"捕获多文件已存在（去重移顶）: {Path.GetFileName(paths[0])} 等 {paths.Length} 个文件");
-            return;
+            case ClipboardAddResult.Duplicate:
+            {
+                // 入库已 Touch 移顶：不再重试
+                _retryPaths = null;
+                Log.Info($"捕获多文件已存在（去重移顶）: {Path.GetFileName(paths[0])} 等 {paths.Length} 个文件");
+                return;
+            }
         }
         if (++_retryCount >= MaxFileRetries)
         {

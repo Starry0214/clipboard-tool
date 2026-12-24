@@ -297,3 +297,75 @@ func TestCleanupClipFilesUserIsolation(t *testing.T) {
 	}
 	_ = didA
 }
+
+// 客户端 clip_files 发大写 groupHash、delete 发小写 hash 时仍能匹配并清理（InsertMessage 统一小写归一化）。
+func TestCleanupClipFilesUppercaseGroupHashMatchesLowercaseDelete(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+	now := time.Now().UnixMilli()
+	upperHash := strings.Repeat("AB", 32)
+	lowerHash := strings.ToLower(upperHash)
+	m, _ := s.InsertMedia(uid, []byte("uppercase-group-hash-media"))
+	id := insertClipFilesMsg(t, s, uid, did, upperHash, m)
+	if _, err := s.InsertMessage(uid, did, "delete", []byte(`{"hash":"`+lowerHash+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Cleanup(uid, now-7*24*3600*1000); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	var cnt int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = ?`, id).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("uppercase clip_files hash not matched by lowercase delete: remaining messages=%d", cnt)
+	}
+	if _, err := s.GetMedia(uid, m); err == nil {
+		t.Fatalf("media %d should be cleaned after lowercase delete matched normalized group hash", m)
+	}
+}
+
+// 异常 items 形态（字符串、标量数组、顶层非对象、非法 JSON）不能让 Cleanup 报错，也不能影响其他消息的引用保护。
+func TestCleanupClipFilesMalformedItemsDoesNotBreakCleanup(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+	now := time.Now().UnixMilli()
+	kept, _ := s.InsertMedia(uid, []byte("kept-by-valid-group"))
+	orphan, _ := s.InsertMedia(uid, []byte("orphan"))
+	// 合法对象项引用 kept；同一 items 数组混入数字、字符串、null、数组，均应被跳过。
+	validGroup := fmt.Sprintf(`{"groupHash":"%s","totalSize":1,"items":[123,"bad",null,[1,2],{"mediaId":%d,"name":"ok.txt","size":1,"hash":"h"}]}`, strings.Repeat("a", 64), kept)
+	if _, err := s.InsertMessage(uid, did, "clip_files", []byte(validGroup)); err != nil {
+		t.Fatal(err)
+	}
+	malformed := []string{
+		`{"groupHash":"` + strings.Repeat("b", 64) + `","items":"str"}`,
+		`{"groupHash":"` + strings.Repeat("c", 64) + `","items":{"mediaId":` + fmt.Sprint(kept) + `}}`,
+		`{"groupHash":"` + strings.Repeat("d", 64) + `","items":null}`,
+		`{"groupHash":"` + strings.Repeat("e", 64) + `","items":[{"mediaId":"not-a-number"}]}`,
+		`"top-level-scalar"`,
+		`[1,2,3]`,
+		`{bad json`,
+	}
+	for _, payload := range malformed {
+		if _, err := s.InsertMessage(uid, did, "clip_files", []byte(payload)); err != nil {
+			t.Fatalf("InsertMessage(%s): %v", payload, err)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Cleanup(uid, now-7*24*3600*1000); err != nil {
+		t.Fatalf("Cleanup with malformed clip_files items failed: %v", err)
+	}
+	if _, err := s.GetMedia(uid, kept); err != nil {
+		t.Fatalf("media referenced by valid object item was deleted: %v", err)
+	}
+	if _, err := s.GetMedia(uid, orphan); err == nil {
+		t.Fatalf("unreferenced expired media %d should still be deleted", orphan)
+	}
+}

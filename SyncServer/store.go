@@ -258,12 +258,13 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 			}
 		}
 	case "clip_files":
-		// 多文件组：整组哈希由 payload.groupHash 携带，直接写入 messages.hash 供 delete/pin/clear 匹配。
+		// 多文件组：整组哈希由 payload.groupHash 携带；统一小写 hex 写入 messages.hash，
+		// 与 delete/pin 的小写 hash 在 SQLite 默认 BINARY 排序规则下才能匹配。
 		var p struct {
 			GroupHash string `json:"groupHash"`
 		}
 		if json.Unmarshal(payload, &p) == nil && p.GroupHash != "" {
-			hash = p.GroupHash
+			hash = strings.ToLower(p.GroupHash)
 		}
 	case "delete", "pin":
 		var p struct {
@@ -401,18 +402,27 @@ func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	n += k
 
 	// 4) 无引用且超期的 media（被现存 clip_image/clip_file/clip_files 消息引用的保留；内容消息已删则引用消失）
-	// clip_files 的 mediaId 位于 payload.items[].mediaId，用 json_each 展开纳入引用集合，防止整组 media 被误删。
-	// 用 NOT EXISTS 相关子查询而非 NOT IN：子查询结果为 NULL 时 NOT IN 会让整条 DELETE 失效。
-	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ?
-		AND NOT EXISTS (
-			SELECT 1 FROM messages m WHERE m.user_id = media.user_id
-				AND m.type IN ('clip_image', 'clip_file')
-				AND json_valid(m.payload)
-				AND CAST(json_extract(m.payload, '$.mediaId') AS INTEGER) = media.id)
-		AND NOT EXISTS (
-			SELECT 1 FROM messages m, json_each(CASE WHEN m.type = 'clip_files' AND json_valid(m.payload) THEN m.payload ELSE '{}' END, '$.items') j
-			WHERE m.user_id = media.user_id AND m.type = 'clip_files'
-				AND CAST(json_extract(j.value, '$.mediaId') AS INTEGER) = media.id)`, userID, olderThan)
+	// clip_files 的 mediaId 位于 payload.items[].mediaId；json_each 只展开对象数组元素：
+	// items 为非数组或含非对象标量时跳过该条，避免异常 payload 让整轮 media 回收报 malformed JSON。
+	// CTE 一次性汇总仍存活的引用 ID（排除 NULL），避免每个超期 media 行重复扫描全部 messages。
+	res, err = s.db.Exec(`WITH referenced_media(id) AS (
+		SELECT DISTINCT CAST(json_extract(m.payload, '$.mediaId') AS INTEGER)
+		FROM messages m
+		WHERE m.user_id = ? AND m.type IN ('clip_image', 'clip_file')
+			AND json_valid(m.payload) AND json_type(m.payload) = 'object'
+		UNION
+		SELECT DISTINCT CAST(json_extract(j.value, '$.mediaId') AS INTEGER)
+		FROM messages m, json_each(
+			CASE WHEN m.type = 'clip_files' THEN
+				CASE WHEN json_valid(m.payload) THEN
+					CASE WHEN json_type(m.payload) = 'object' THEN
+						CASE WHEN json_type(m.payload, '$.items') = 'array' THEN m.payload ELSE '{}' END
+					ELSE '{}' END
+				ELSE '{}' END
+			ELSE '{}' END, '$.items') j
+		WHERE m.user_id = ? AND m.type = 'clip_files' AND j.type = 'object')
+		DELETE FROM media WHERE user_id = ? AND created_at < ?
+			AND id NOT IN (SELECT id FROM referenced_media WHERE id IS NOT NULL)`, userID, userID, userID, olderThan)
 	if err != nil {
 		return 0, err
 	}
