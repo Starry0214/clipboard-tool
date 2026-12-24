@@ -1374,8 +1374,10 @@ public sealed class SyncService : IDisposable
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
-    /// <summary>只保留纯文件名（先剥离目录部分）并替换非法字符；规避 Windows 保留设备名（CON/COM1 等，含带扩展名形式）
-    /// 以及末尾点/空格；清洗后为空白、点或双点则回退 file.bin。</summary>
+    private const int MaxSanitizedFileNameLength = 200;
+
+    /// <summary>只保留纯文件名（先剥离目录部分）并替换非法字符；规避 Windows 保留设备名（CON/COM1 等，含带扩展名形式）、
+    /// 超长文件名截断（保留扩展名）及末尾点/空格；清洗后为空白、点或双点则回退 file.bin。</summary>
     private static string SanitizeName(string name)
     {
         var leaf = Path.GetFileName(name.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar));
@@ -1385,6 +1387,21 @@ public sealed class SyncService : IDisposable
         var sanitized = new string(leaf.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).TrimEnd('.', ' ');
         if (sanitized.Length == 0 || sanitized is "." or "..")
             return "file.bin";
+        if (sanitized.Length > MaxSanitizedFileNameLength)
+        {
+            var ext = Path.GetExtension(sanitized);
+            if (ext.Length > 0 && ext.Length < MaxSanitizedFileNameLength)
+            {
+                var maxStemLen = MaxSanitizedFileNameLength - ext.Length;
+                sanitized = sanitized[..maxStemLen].TrimEnd('.', ' ') + ext;
+            }
+            else
+            {
+                sanitized = sanitized[..MaxSanitizedFileNameLength].TrimEnd('.', ' ');
+            }
+            if (sanitized.Length == 0 || sanitized is "." or "..")
+                return "file.bin";
+        }
         var stem = Path.GetFileNameWithoutExtension(sanitized).TrimEnd('.', ' ');
         if (ReservedWindowsNames.Contains(stem))
             sanitized = "_" + sanitized;

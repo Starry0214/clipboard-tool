@@ -271,7 +271,7 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 			Hash string `json:"hash"`
 		}
 		if json.Unmarshal(payload, &p) == nil && p.Hash != "" {
-			hash = p.Hash
+			hash = strings.ToLower(p.Hash)
 		}
 	}
 	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload, hash) VALUES(?, ?, ?, ?, ?, ?, ?)`,
@@ -335,6 +335,7 @@ func (s *Store) MediaHash(userID, mediaID int64) (string, bool) {
 
 // UpsertPin 置顶/取消置顶（幂等，按 user_id+hash 维度）。
 func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
+	hash = strings.ToLower(hash)
 	_, err := s.db.Exec(`INSERT INTO pins(user_id, hash, pinned, updated_at) VALUES(?, ?, ?, ?)
 		ON CONFLICT(user_id, hash) DO UPDATE SET pinned = excluded.pinned, updated_at = excluded.updated_at`,
 		userID, hash, pinned, time.Now().UnixMilli())
@@ -343,7 +344,7 @@ func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
 
 // DeletePin 彻底删除置顶条目时移除其置顶标记（软删除，内容由 cleanup 清除）。
 func (s *Store) DeletePin(userID int64, hash string) error {
-	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, hash)
+	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, strings.ToLower(hash))
 	return err
 }
 

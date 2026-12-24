@@ -369,3 +369,52 @@ func TestCleanupClipFilesMalformedItemsDoesNotBreakCleanup(t *testing.T) {
 		t.Fatalf("unreferenced expired media %d should still be deleted", orphan)
 	}
 }
+
+// 小写 clip_files.groupHash 遇到大写 delete/pin hash 时仍能正确匹配（统一小写归一化）。
+func TestCleanupClipFilesLowercaseGroupHashMatchesUppercaseDeleteAndPin(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+	now := time.Now().UnixMilli()
+	old := now - 8*24*3600*1000
+	delLower := strings.Repeat("cd", 32)
+	pinLower := strings.Repeat("ef", 32)
+	mDel, _ := s.InsertMedia(uid, []byte("uppercase-delete-media"))
+	mPin, _ := s.InsertMedia(uid, []byte("uppercase-pin-media"))
+	idDel := insertClipFilesMsg(t, s, uid, did, delLower, mDel)
+	idPin := insertClipFilesMsg(t, s, uid, did, pinLower, mPin)
+	if _, err := s.InsertMessage(uid, did, "delete", []byte(`{"hash":"`+strings.ToUpper(delLower)+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertPin(uid, strings.ToUpper(pinLower), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE messages SET ts = ? WHERE id IN (?, ?)`, old, idDel, idPin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, old, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Cleanup(uid, now-7*24*3600*1000); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	var delCnt, pinCnt int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = ?`, idDel).Scan(&delCnt); err != nil {
+		t.Fatal(err)
+	}
+	if delCnt != 0 {
+		t.Fatalf("lowercase clip_files not deleted by uppercase delete: count=%d", delCnt)
+	}
+	if _, err := s.GetMedia(uid, mDel); err == nil {
+		t.Fatalf("media %d should be deleted after uppercase delete matched lowercase groupHash", mDel)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = ?`, idPin).Scan(&pinCnt); err != nil {
+		t.Fatal(err)
+	}
+	if pinCnt != 1 {
+		t.Fatalf("lowercase clip_files not protected by uppercase pin: count=%d", pinCnt)
+	}
+	if _, err := s.GetMedia(uid, mPin); err != nil {
+		t.Fatalf("pinned media %d should survive expiry cleanup: %v", mPin, err)
+	}
+}

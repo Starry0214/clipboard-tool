@@ -276,15 +276,15 @@ public sealed class SyncClient : IDisposable
                     using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/media/{mediaId}");
                     req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
                     using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                    if (resp.StatusCode != System.Net.HttpStatusCode.OK)
+                    {
+                        Log.Error($"媒体流式下载 HTTP 失败: mirror={baseUrl} mediaId={mediaId} status={(int)resp.StatusCode}");
+                        continue;
+                    }
                     if (idx != start)
                     {
                         Volatile.Write(ref _baseIndex, idx);
-                        Log.Info($"同步镜像切换: {baseUrl}（前一镜像网络失败）");
-                    }
-                    if (resp.StatusCode != System.Net.HttpStatusCode.OK)
-                    {
-                        Log.Error($"媒体流式下载 HTTP 失败: mediaId={mediaId} status={(int)resp.StatusCode}");
-                        return false;
+                        Log.Info($"同步镜像切换: {baseUrl}（前一镜像下载失败）");
                     }
                     await using (var src = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false))
                     await using (var dst = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
