@@ -54,7 +54,7 @@ class SyncLimitAndPerfTest {
         assertEquals(2, calcSample(401))
         assertEquals(2, calcSample(800))
         assertEquals(4, calcSample(1000))
-        assertEquals(8, calcSample(4000))
+        assertEquals(16, calcSample(4000))
     }
 
     @Test

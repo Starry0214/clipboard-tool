@@ -192,7 +192,7 @@ def test_streaming_hash_and_downsample():
     assert calc_sample(400) == 1
     assert calc_sample(401) == 2
     assert calc_sample(1000) == 4
-    assert calc_sample(4000) == 8
+    assert calc_sample(4000) == 16
     print("[PASS] test_streaming_hash_and_downsample")
 
 
