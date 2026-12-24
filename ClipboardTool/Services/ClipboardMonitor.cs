@@ -124,6 +124,7 @@ public sealed class ClipboardMonitor
                     Content = path,
                     Image = png, // 仅用于内容哈希去重，不入库
                     Thumb = thumb,
+                    FileSize = png.Length,
                     CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 };
                 var added = _store.Add(entry);
@@ -149,7 +150,9 @@ public sealed class ClipboardMonitor
                     && File.Exists(dropFiles[0]) && TryCaptureImageFile(dropFiles[0]))
                     return;
                 var files = dropFiles;
-                var entry = new Entry { Type = "file", Content = files[0], CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+                long fsize = 0;
+                try { if (File.Exists(files[0])) fsize = new FileInfo(files[0]).Length; } catch (IOException) { }
+                var entry = new Entry { Type = "file", Content = files[0], FileSize = fsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
                 if (_store.Add(entry))
                 {
                     EntryCaptured?.Invoke(entry);
@@ -218,7 +221,9 @@ public sealed class ClipboardMonitor
             _retryPath = null;
             return;
         }
-        var entry = new Entry { Type = "file", Content = path, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+        long rsize = 0;
+        try { if (File.Exists(path)) rsize = new FileInfo(path).Length; } catch (IOException) { }
+        var entry = new Entry { Type = "file", Content = path, FileSize = rsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
         if (_store.Add(entry))
         {
             _retryPath = null;
@@ -262,12 +267,24 @@ public sealed class ClipboardMonitor
     /// 返回 false = 文件不可读或解码失败（假图/加密媒体），调用方回落"文件"条目。</summary>
     private bool TryCaptureImageFile(string path)
     {
+        long fileSize;
+        try
+        {
+            fileSize = new FileInfo(path).Length;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        // 大图文件（>25 MiB）直接回落文件分支，避免 UI 线程整份读入内存并编码缩略图
+        if (fileSize > SyncService.AutoSyncMaxBytes)
+            return false;
         byte[] bytes;
         try
         {
             // FileShare.ReadWrite：文件可能被来源应用（WPS/图片查看器）占用打开
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var ms = new MemoryStream();
+            using var ms = new MemoryStream((int)Math.Min(fileSize, int.MaxValue));
             fs.CopyTo(ms);
             bytes = ms.ToArray();
         }
@@ -287,6 +304,7 @@ public sealed class ClipboardMonitor
                 Content = saved,
                 Image = bytes, // 仅用于内容哈希去重，不入库
                 Thumb = thumb,
+                FileSize = bytes.Length,
                 CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             };
             if (_store.Add(entry))

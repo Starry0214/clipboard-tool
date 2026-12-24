@@ -43,6 +43,11 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -84,7 +89,9 @@ CREATE TABLE IF NOT EXISTS media (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_ts ON messages(user_id, ts);
-CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);`)
+CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_created_at ON media(created_at);`)
 	return err
 }
 
@@ -166,6 +173,14 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 		return 0, err
 	}
 	return id, nil
+}
+
+// MessageByID 按主键 O(1) 读取单条消息，避免写入后全量拉取历史。
+func (s *Store) MessageByID(id int64) (Message, error) {
+	var m Message
+	err := s.db.QueryRow(`SELECT type, origin_device_id, seq, ts, payload FROM messages WHERE id = ?`, id).
+		Scan(&m.Type, &m.OriginDeviceID, &m.Seq, &m.Ts, &m.Payload)
+	return m, err
 }
 
 func (s *Store) MessagesSince(userID int64, since int64) ([]Message, error) {

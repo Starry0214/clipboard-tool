@@ -30,11 +30,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -45,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.starry.clipboardtool.AppState
 import com.starry.clipboardtool.data.Entry
 import com.starry.clipboardtool.sync.ClipboardEvents
+import com.starry.clipboardtool.sync.SyncService
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,7 +59,9 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
     var typeFilter by remember { mutableStateOf("") } // "" | text | image | file
+    var actionTarget by remember { mutableStateOf<Entry?>(null) }
     var deleteTarget by remember { mutableStateOf<Entry?>(null) }
+    var entries by remember { mutableStateOf<List<Entry>>(emptyList()) }
     var selecting by remember { mutableStateOf(false) } // 多选模式
     var selectedIds by remember { mutableStateOf(setOf<Long>()) }
     var batchDelete by remember { mutableStateOf(false) } // 多选删除弹窗
@@ -74,8 +81,11 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
         onDispose { AppState.syncService?.onHistoryChanged = {} }
     }
 
-    val entries = remember(refresh, typeFilter) {
-        AppState.store.query(null, typeFilter.ifEmpty { null }, null)
+    LaunchedEffect(refresh, typeFilter) {
+        val loaded = withContext(Dispatchers.IO) {
+            AppState.store.query(null, typeFilter.ifEmpty { null }, null)
+        }
+        entries = loaded
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -143,7 +153,7 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                             ClipboardEvents.writeClip(context, entry, AppState.store)
                             Toast.makeText(context, "已写入剪贴板", Toast.LENGTH_SHORT).show()
                         }, onLongClick = {
-                            deleteTarget = entry
+                            actionTarget = entry
                         })
                     }
                 }
@@ -165,6 +175,39 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                     enabled = selectedIds.isNotEmpty()) { Text("删除") }
             }
         }
+    }
+
+    // 单条长按快捷菜单：同步到服务器 / 删除
+    actionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text("条目操作") },
+            text = {
+                Text(if (target.syncState == SyncService.SYNC_STATE_OVERSIZE)
+                    "该条目超过 25MB 默认仅本地保存，可手动点击同步到服务器。"
+                else
+                    "选择要执行的操作：")
+            },
+            confirmButton = {
+                Row {
+                    if (AppState.syncService?.isActive == true) {
+                        val isSyncing = target.syncState == SyncService.SYNC_STATE_SYNCING
+                        TextButton(
+                            enabled = !isSyncing,
+                            onClick = {
+                                actionTarget = null
+                                AppState.syncService?.forceSyncEntry(target) { msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }) { Text(if (isSyncing) "正在同步…" else "同步到服务器") }
+                    }
+                    TextButton(onClick = {
+                        actionTarget = null
+                        deleteTarget = target
+                    }) { Text("删除") }
+                    TextButton(onClick = { actionTarget = null }) { Text("取消") }
+                }
+            })
     }
 
     // 单条长按删除对话框：本地删除 / 彻底删除（同步删除服务器与其他设备）
@@ -218,8 +261,8 @@ fun HistoryScreen(onOpenSettings: () -> Unit) {
                     }
                     TextButton(onClick = {
                         selected.forEach { entry ->
-                            // 文件条目无法跨端彻底删除，固定本地删除
-                            AppState.syncService?.deleteEntry(entry, fully = entry.type != "file")
+                            // 仅移除本机记录，不发送彻底删除
+                            AppState.syncService?.deleteEntry(entry, fully = false)
                         }
                         exitSelection()
                     }) { Text("本地删除") }
@@ -240,11 +283,13 @@ private fun EntryRow(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit,
         verticalAlignment = Alignment.CenterVertically) {
         when (entry.type) {
             "image" -> {
-                val bmp = remember(entry.id) {
-                    entry.thumb?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                val bmp by produceState<android.graphics.Bitmap?>(initialValue = null, entry.id, entry.thumb) {
+                    value = withContext(Dispatchers.Default) {
+                        entry.thumb?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    }
                 }
                 if (bmp != null) {
-                    Image(bmp.asImageBitmap(), contentDescription = null,
+                    Image(bmp!!.asImageBitmap(), contentDescription = null,
                         modifier = Modifier.size(48.dp))
                 } else {
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { Text("图") }
@@ -261,8 +306,17 @@ private fun EntryRow(entry: Entry, onClick: () -> Unit, onLongClick: () -> Unit,
         Column(modifier = Modifier.weight(1f)) {
             Text(entry.content, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium)
-            if (entry.source == "pc") {
-                Text("电脑", color = Color(0xFF0078D4), style = MaterialTheme.typography.labelSmall)
+            Row {
+                if (entry.source == "pc") {
+                    Text("电脑", color = Color(0xFF0078D4), style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(end = 6.dp))
+                }
+                if (entry.syncState == SyncService.SYNC_STATE_OVERSIZE) {
+                    Text(">25MB 仅本地", color = Color(0xFFB42318), style = MaterialTheme.typography.labelSmall)
+                }
+                if (entry.syncState == SyncService.SYNC_STATE_SYNCING) {
+                    Text("同步中…", color = Color(0xFF0078D4), style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
         trailing?.invoke()

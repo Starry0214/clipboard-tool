@@ -169,5 +169,71 @@ public partial class MainWindow : Window
             app.ApplySettings();
     }
 
+    private static Entry? ContextEntry(object sender)
+        => sender is MenuItem { Parent: ContextMenu cm } && cm.PlacementTarget is FrameworkElement fe
+            ? fe.DataContext as Entry
+            : null;
+
+    private void OnContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is ContextMenu cm && cm.PlacementTarget is FrameworkElement fe
+            && fe.DataContext is Entry entry)
+        {
+            if (cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
+                pin.Header = entry.Pinned ? "取消置顶" : "置顶";
+            var sync = (Application.Current as App)?.SyncService;
+            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
+            foreach (var item in cm.Items)
+            {
+                if (item is MenuItem mi && mi.Header?.ToString()?.StartsWith("同步") == true)
+                {
+                    mi.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                    var isSyncing = entry.SyncState == SyncService.SyncStateSyncing;
+                    mi.IsEnabled = !isSyncing;
+                    mi.Header = isSyncing ? "正在同步…" : "同步到服务器";
+                }
+                else if (item is Separator sep && sep.Name == "SyncMenuSep")
+                {
+                    sep.Visibility = canShowSync ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
+    }
+
+    private void OnCtxPin(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        (Application.Current as App)?.SyncService?.SetPinned(entry, !entry.Pinned);
+        Refresh();
+    }
+
+    private void OnCtxDelete(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        var dlg = new DeleteDialog(entry) { Owner = this };
+        if (dlg.ShowDialog() != true)
+            return;
+        (Application.Current as App)?.SyncService?.DeleteEntry(entry, dlg.Fully);
+        Refresh();
+    }
+
+    private async void OnSyncToServer(object sender, RoutedEventArgs e)
+    {
+        if (ContextEntry(sender) is not Entry entry)
+            return;
+        var sync = (Application.Current as App)?.SyncService;
+        if (sync is null)
+        {
+            MessageBox.Show(this, "未连接同步服务。", "剪贴板助手", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var (ok, msg) = await sync.ForceSyncEntryAsync(entry);
+        Refresh();
+        MessageBox.Show(this, msg, "剪贴板助手", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
     private void OnRefresh(object sender, RoutedEventArgs e) => Refresh();
 }

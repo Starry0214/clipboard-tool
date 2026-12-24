@@ -8,11 +8,13 @@ import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.File
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
@@ -74,6 +76,18 @@ class SyncClient(private val baseUrl: String, private val token: String) {
     suspend fun login(username: String, password: String, deviceName: String): AuthResult? =
         auth("/api/auth/login", username, password, deviceName)
 
+    /** 流式上传文件到 /api/media（避免 25MB+ 文件整份读入 ByteArray）。 */
+    suspend fun uploadMedia(file: File): Long? = runCatching {
+        http.newCall(Request.Builder()
+            .url(baseUrl.trimEnd('/') + "/api/media")
+            .post(file.asRequestBody("application/octet-stream".toMediaType()))
+            .header("Authorization", "Bearer $token")
+            .build()).execute().use { resp ->
+            if (resp.code != 201) null
+            else JSONObject(resp.body?.string() ?: "").getLong("mediaId")
+        }
+    }.getOrNull()
+
     suspend fun uploadMedia(bytes: ByteArray): Long? = runCatching {
         http.newCall(Request.Builder()
             .url(baseUrl.trimEnd('/') + "/api/media")
@@ -84,6 +98,19 @@ class SyncClient(private val baseUrl: String, private val token: String) {
             else JSONObject(resp.body?.string() ?: "").getLong("mediaId")
         }
     }.getOrNull()
+
+    /** 流式下载媒体到目标文件（避免大文件全量进内存）。 */
+    suspend fun downloadMediaToFile(id: Long, dest: File): Boolean = runCatching {
+        http.newCall(Request.Builder()
+            .url(baseUrl.trimEnd('/') + "/api/media/$id")
+            .header("Authorization", "Bearer $token")
+            .build()).execute().use { resp ->
+            if (resp.code != 200) return@use false
+            val stream = resp.body?.byteStream() ?: return@use false
+            dest.outputStream().use { out -> stream.copyTo(out) }
+            dest.length() > 0
+        }
+    }.getOrDefault(false)
 
     suspend fun downloadMedia(id: Long): ByteArray? = runCatching {
         http.newCall(Request.Builder()

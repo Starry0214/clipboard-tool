@@ -17,6 +17,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class SyncService(private val context: Context) {
+    companion object {
+        const val AUTO_SYNC_MAX_BYTES = 25L * 1024 * 1024L
+        const val SYNC_STATE_OVERSIZE = "local_only_oversize"
+        const val SYNC_STATE_SYNCING = "syncing"
+        const val SYNC_STATE_MANUAL_SYNCED = "manual_synced"
+    }
+
     val mirrors = listOf("https://code.starry0214.one/sync", "https://107.175.228.83:8081")
     var onStatus: (String) -> Unit = {}
     var onHistoryChanged: () -> Unit = {}
@@ -186,12 +193,60 @@ class SyncService(private val context: Context) {
 
     private suspend fun upload(entry: Entry) {
         val c = client ?: return
-        // 手机端只同步文字；图片/文件仅存本地历史（用户场景：电脑端复制图片/文件同步过来）
-        if (entry.type != "text") return
+        // 超过 25 MiB 的媒体/文件默认不同步，仅存本地
+        if (entry.type != "text") {
+            val f = File(entry.content)
+            val size = if (entry.fileSize > 0) entry.fileSize else if (f.exists()) f.length() else 0L
+            if (size > AUTO_SYNC_MAX_BYTES) {
+                AppState.store.updateSyncState(entry.id, SYNC_STATE_OVERSIZE)
+                main.post { onHistoryChanged() }
+            }
+            return
+        }
         // 启动窗口期 WS 未连上时延迟重试，避免入库但丢上传
         repeat(3) { attempt ->
             if (c.sendClipText(entry.content)) return
             delay(3000)
+        }
+    }
+
+    /** 用户在列表快捷菜单手动点击“同步到服务器”：绕过 25 MiB 阈值，流式上传，失败不入自动重试队列。 */
+    fun forceSyncEntry(entry: Entry, onDone: (String) -> Unit) {
+        val c = client
+        if (!running || c == null) {
+            onDone("未连接，无法同步")
+            return
+        }
+        scope.launch {
+            if (entry.type == "text") {
+                val ok = c.sendClipText(entry.content)
+                main.post { onDone(if (ok) "已同步到服务器" else "同步失败，请稍后重试") }
+                return@launch
+            }
+            val file = File(entry.content)
+            if (!file.exists()) {
+                main.post { onDone("本地文件已不存在，无法同步") }
+                return@launch
+            }
+            val wasOversize = file.length() > AUTO_SYNC_MAX_BYTES || entry.syncState == SYNC_STATE_OVERSIZE
+            AppState.store.updateSyncState(entry.id, SYNC_STATE_SYNCING)
+            main.post { onHistoryChanged() }
+            val mediaId = c.uploadMedia(file)
+            if (mediaId == null) {
+                AppState.store.updateSyncState(entry.id, if (wasOversize) SYNC_STATE_OVERSIZE else "")
+                main.post {
+                    onHistoryChanged()
+                    onDone("同步失败：媒体上传失败")
+                }
+                return@launch
+            }
+            val msgType = if (entry.type == "image") "clip_image" else "clip_file"
+            val ok = c.sendClipMedia(msgType, mediaId, file.name, file.length())
+            AppState.store.updateSyncState(entry.id, if (ok) SYNC_STATE_MANUAL_SYNCED else if (wasOversize) SYNC_STATE_OVERSIZE else "")
+            main.post {
+                onHistoryChanged()
+                onDone(if (ok) "已同步到服务器" else "同步失败：消息发送失败")
+            }
         }
     }
 
@@ -231,21 +286,29 @@ class SyncService(private val context: Context) {
             }
             "clip_image" -> {
                 val id = m.mediaId?.toLongOrNull() ?: return
-                val bytes = c.downloadMedia(id) ?: return
-                val path = store.saveImageFile(bytes)
-                val entry = Entry(type = "image", content = path, source = "pc",
-                    thumb = store.makeThumb(bytes),
+                val dest = store.newImageFile()
+                if (!c.downloadMediaToFile(id, dest)) {
+                    dest.delete()
+                    return
+                }
+                val entry = Entry(type = "image", content = dest.absolutePath, source = "pc",
+                    thumb = store.makeThumbFromFile(dest),
+                    fileSize = dest.length(),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
-                if (!store.add(entry)) File(path).delete()
+                if (!store.add(entry)) dest.delete()
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
             }
             "clip_file" -> {
                 val id = m.mediaId?.toLongOrNull() ?: return
-                val bytes = c.downloadMedia(id) ?: return
-                val path = store.saveRemoteFile(m.name ?: "file.bin", bytes)
-                val entry = Entry(type = "file", content = path, source = "pc",
+                val dest = store.newRemoteFile(m.name ?: "file.bin")
+                if (!c.downloadMediaToFile(id, dest)) {
+                    dest.delete()
+                    return
+                }
+                val entry = Entry(type = "file", content = dest.absolutePath, source = "pc",
+                    fileSize = dest.length(),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
-                if (!store.add(entry)) File(path).delete()
+                if (!store.add(entry)) dest.delete()
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
             }
         }

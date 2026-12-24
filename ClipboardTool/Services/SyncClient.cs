@@ -40,6 +40,9 @@ public sealed class SyncClient : IDisposable
         return TimeSpan.FromSeconds(Math.Clamp(secs, 120, 600));
     }
 
+    private static TimeSpan DownloadTimeoutFor(long bytes) =>
+        bytes > 0 ? UploadTimeoutFor(bytes) : MediaTimeout;
+
     /// <summary>镜像列表（[0]=域名走境外中继，[1]=IP 直连同后端；直连吞吐/延迟稳定得多）。
     /// 请求网络失败/超时自动切下一镜像重试，拿到任何 HTTP 响应即认为该镜像可达并记住。</summary>
     private readonly string[] _bases;
@@ -161,6 +164,38 @@ public sealed class SyncClient : IDisposable
     public static Task<(long DeviceId, string Token)?> LoginAsync(string baseUrl, string username, string password, string deviceName)
         => LoginAsync(new[] { baseUrl }, username, password, deviceName);
 
+    /// <summary>流式上传本地文件（避免 25MB+ 大文件整份读入 byte[] 造成内存峰值）。</summary>
+    public async Task<long?> UploadMediaFileAsync(string path, long size)
+    {
+        try
+        {
+            var resp = await SendWithFallbackAsync(baseUrl =>
+                {
+                    var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    var content = new StreamContent(fs);
+                    content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                    content.Headers.ContentLength = size;
+                    var req = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/media")
+                    {
+                        Content = content,
+                    };
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+                    return req;
+                }, UploadTimeoutFor(size)).ConfigureAwait(false);
+            if (resp is null) return null;
+            using var _ = resp;
+            if (resp.StatusCode != System.Net.HttpStatusCode.Created)
+                return null;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            return doc.RootElement.GetProperty("mediaId").GetInt64();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"媒体流式上传异常: {path} {size} 字节 {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
+
     public async Task<long?> UploadMediaAsync(byte[] data)
     {
         try
@@ -190,19 +225,17 @@ public sealed class SyncClient : IDisposable
         }
     }
 
-    public async Task<byte[]?> DownloadMediaAsync(long mediaId)
+    public async Task<byte[]?> DownloadMediaAsync(long mediaId, long expectedSize = 0)
     {
         try
         {
-            // 媒体下载独立超时：失败快速返回交给 seq 级重试，不拖住拉取应用循环。
-            // 大文件（桌面截图/视频）30s 全局默认在境外中继上不够（12:52 实测 mediaId=1161
-            // 两次 TaskCanceled），按请求放宽到 90s。
+            // 媒体下载独立超时：已知体积时按 UploadTimeoutFor 自适应（兼容 25MB+ 手动同步回传），否则 90s。
             var resp = await SendWithFallbackAsync(baseUrl =>
                 {
                     var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/media/{mediaId}");
                     req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
                     return req;
-                }, MediaTimeout).ConfigureAwait(false);
+                }, DownloadTimeoutFor(expectedSize)).ConfigureAwait(false);
             if (resp is null) return null;
             using var _ = resp;
             if (resp.StatusCode != System.Net.HttpStatusCode.OK)
