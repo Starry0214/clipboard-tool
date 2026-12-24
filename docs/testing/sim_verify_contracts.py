@@ -53,9 +53,12 @@ def test_source_contracts():
     assert "fully = false" in hs_kt
     assert "Dispatchers.IO" in hs_kt
 
-    # 4. XAML well-formedness
+    # 4. XAML well-formedness & Binding syntax guard
     for xaml in ("ClipboardTool/MainWindow.xaml", "ClipboardTool/OverlayWindow.xaml"):
         ET.parse(ROOT / xaml)
+    for xaml_file in sorted((ROOT / "ClipboardTool").rglob("*.xaml")):
+        xaml_src = xaml_file.read_text(encoding="utf-8")
+        assert "{Binding," not in xaml_src, f"Invalid '{{Binding,' syntax in {xaml_file.relative_to(ROOT)}"
     # 5. Audit fix regression assertions
     del_fn_idx = store_go.index("func (s *Store) DeleteMessagesByHash")
     del_fn = store_go[del_fn_idx:store_go.index("func (s *Store) countMediaRefs")]

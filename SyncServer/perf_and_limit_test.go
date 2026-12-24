@@ -185,7 +185,18 @@ func TestMessageByID(t *testing.T) {
 func TestWSBroadcastUsesMessageByID(t *testing.T) {
 	a, s := newTestApp(t)
 	_, tokPC := registerToken(t, a, "alice", "pc")
-	_, tokPhone := registerToken(t, a, "alice", "phone")
+	loginRec := doJSON(t, a, "POST", "/api/auth/login",
+		`{"username":"alice","password":"secret123","deviceName":"phone"}`, "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login phone = %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil || loginResp.Token == "" {
+		t.Fatalf("unmarshal login phone: err=%v body=%s", err, loginRec.Body.String())
+	}
+	tokPhone := loginResp.Token
 
 	srv := httptest.NewServer(a.mux)
 	defer srv.Close()
