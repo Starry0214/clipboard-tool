@@ -17,6 +17,7 @@ public partial class DeleteDialog : Window
         InitializeComponent();
         var preview = entry.Type == "image" ? "[图片]" :
             entry.Type == "file" ? System.IO.Path.GetFileName(entry.Content) :
+            entry.Type == "files" ? ClipboardStore.FormatFilesDisplay(ClipboardStore.ParseFilePaths(entry)) :
             (entry.Content.Length > 40 ? entry.Content[..40] + "…" : entry.Content);
         // 未登录时同步不可用，彻底删除无意义：隐藏按钮，提示只讲本地删除
         var loggedIn = (Application.Current as App)?.SyncService?.LoggedIn == true;

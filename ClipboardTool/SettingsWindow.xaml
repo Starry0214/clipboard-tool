@@ -2,12 +2,12 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="设置"
-        Width="400" Height="420"
-        MinWidth="360" MinHeight="380"
+        Width="440" Height="540"
+        MinWidth="400" MinHeight="440"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResize"
         ShowInTaskbar="False"
-        Background="#F3F3F3"
+        Background="{StaticResource WindowBgBrush}"
         Icon="{StaticResource AppIcon}">
     <Grid Margin="20">
         <Grid.RowDefinitions>
@@ -15,41 +15,49 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="0,0,8,0">
-                <TextBlock Text="全局热键" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <CheckBox x:Name="WinVCheck" Content="启用 Win+V 覆盖（接管系统剪贴板历史）"
-                          Style="{StaticResource FluentCheckBox}" Margin="0,0,0,4"/>
-                <Border x:Name="WinVHintBox" Background="#E8F0FE" CornerRadius="6" Padding="10,8"
-                        Margin="0,0,0,10" Visibility="Collapsed">
-                    <TextBlock Text="已启用 Win+V 覆盖模式：快捷键固定为 Win+V，系统剪贴板历史将被自动接管，无需手动关闭系统设置，也无需修改下方快捷键。"
-                               FontSize="12" Foreground="#0078D4" TextWrapping="Wrap" LineHeight="18"/>
-                </Border>
-                <TextBlock Text="自定义快捷键" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
-                <TextBox x:Name="HotkeyBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,16"/>
-
-                <TextBlock Text="历史条数上限" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <TextBlock Text="范围 10 ~ 10000" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
-                <TextBox x:Name="MaxBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,16"/>
-
-                <TextBlock Text="悬浮列表高度" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <TextBlock Text="像素，0 = 按屏幕高度自动适配（70%）" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
-                <TextBox x:Name="OverlayHeightBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,16"/>
-
-                <TextBlock Text="启动与粘贴选项" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,8"/>
-                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,8">
-                    <StackPanel Margin="4">
-                        <CheckBox x:Name="AutoStartCheck" Content="开机自动启动" Style="{StaticResource FluentCheckBox}"/>
-                        <CheckBox x:Name="StartMenuCheck" Content="添加到开始菜单" Style="{StaticResource FluentCheckBox}" Margin="0,6,0,0"/>
-                        <CheckBox x:Name="PlainCheck" Content="粘贴时默认去格式（纯文本）" Style="{StaticResource FluentCheckBox}" Margin="0,6,0,0"/>
+                <TextBlock Text="全局热键" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <CheckBox x:Name="WinVCheck" Content="启用 Win+V 覆盖（接管系统剪贴板历史）"
+                                  Style="{StaticResource FluentCheckBox}" Margin="0,0,0,8"/>
+                        <Border x:Name="WinVHintBox" Background="#E8F0FE" CornerRadius="6" Padding="10,8"
+                                Margin="0,0,0,10" Visibility="Collapsed">
+                            <TextBlock Text="已启用 Win+V 覆盖模式：快捷键固定为 Win+V，系统剪贴板历史将被自动接管，无需手动关闭系统设置，也无需修改下方快捷键。"
+                                       FontSize="12" Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" LineHeight="18"/>
+                        </Border>
+                        <TextBlock Text="自定义快捷键" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,6"/>
+                        <TextBox x:Name="HotkeyBox" Style="{StaticResource FluentTextBox}" Margin="0"/>
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="数据目录" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,4">
-                    <StackPanel Margin="4">
+                <TextBlock Text="显示与历史" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,12,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <TextBlock Text="历史条数上限" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4"/>
+                        <TextBlock Text="范围 10 ~ 10000" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,6"/>
+                        <TextBox x:Name="MaxBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,12"/>
+                        <TextBlock Text="悬浮列表高度" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4"/>
+                        <TextBlock Text="像素，0 = 按屏幕高度自动适配（70%）" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,6"/>
+                        <TextBox x:Name="OverlayHeightBox" Style="{StaticResource FluentTextBox}" Margin="0"/>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock Text="启动与粘贴选项" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,12,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <CheckBox x:Name="AutoStartCheck" Content="开机自动启动" Style="{StaticResource FluentCheckBox}" Margin="0,0,0,8"/>
+                        <CheckBox x:Name="StartMenuCheck" Content="添加到开始菜单" Style="{StaticResource FluentCheckBox}" Margin="0,0,0,8"/>
+                        <CheckBox x:Name="PlainCheck" Content="粘贴时默认去格式（纯文本）" Style="{StaticResource FluentCheckBox}" Margin="0"/>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock Text="数据目录" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,12,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
                         <TextBlock Text="历史记录与设置保存在独立数据目录，更新/覆盖程序不会丢失内容。"
-                                   FontSize="12" Foreground="#888888" TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,6"/>
+                                   FontSize="12" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,8"/>
                         <TextBlock x:Name="DataDirText" FontSize="11" Foreground="#666666" TextWrapping="Wrap" LineHeight="16"/>
                         <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                             <Button Content="打开数据目录" Style="{StaticResource FluentButtonSecondary}"
@@ -60,31 +68,31 @@
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="关于" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,4">
-                    <StackPanel Margin="4">
-                        <TextBlock x:Name="AboutVersionText" FontSize="12" Foreground="#666666" Margin="0,0,0,6"/>
+                <TextBlock Text="关于" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,12,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <TextBlock x:Name="AboutVersionText" FontSize="12" Foreground="#666666" Margin="0,0,0,8"/>
                         <Button Content="查看历史更新记录" Style="{StaticResource FluentButtonSecondary}"
                                 Padding="10,4" FontSize="12" Click="OnOpenChangelog"/>
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="实验性功能" FontWeight="SemiBold" Foreground="#1A1A1A" Margin="0,0,0,6"/>
-                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,4">
-                    <StackPanel Margin="4">
+                <TextBlock Text="实验性功能" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,12,0,6"/>
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
                         <CheckBox x:Name="SyncCheck" Content="多端同步（实验性）"
-                                  Style="{StaticResource FluentCheckBox}"/>
+                                  Style="{StaticResource FluentCheckBox}" Margin="0,0,0,4"/>
                         <TextBlock Text="开启后，本机复制的内容经自建服务器同步到同一账号下的其他设备，手机复制的内容会出现在本机历史并标注「手机」来源。同步为实验性功能，请先点击下方按钮在手机上安装 App，并在手机与电脑上登录同一账号。"
-                                   FontSize="12" Foreground="#888888" TextWrapping="Wrap" LineHeight="18" Margin="0,4,0,0"/>
+                                   FontSize="12" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" LineHeight="18"/>
                         <Button x:Name="DownloadAppBtn" Content="下载手机版 App（Android）"
                                 Style="{StaticResource FluentButtonSecondary}" Padding="10,4" FontSize="12"
                                 Margin="0,8,0,0" Click="OnDownloadApp"/>
                         <StackPanel x:Name="SyncPanel" Margin="0,10,0,0" Visibility="Collapsed">
-                            <TextBlock Text="账号" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
+                            <TextBlock Text="账号" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4"/>
                             <TextBox x:Name="SyncUserBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,8"/>
-                            <TextBlock Text="密码" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
+                            <TextBlock Text="密码" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4"/>
                             <PasswordBox x:Name="SyncPassBox" Style="{StaticResource FluentPasswordBox}" Margin="0,0,0,8"/>
-                            <TextBlock Text="设备名称（如：工作电脑）" FontSize="12" Foreground="#888888" Margin="0,0,0,4"/>
+                            <TextBlock Text="设备名称（如：工作电脑）" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4"/>
                             <TextBox x:Name="SyncDeviceBox" Style="{StaticResource FluentTextBox}" Margin="0,0,0,10"/>
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="SyncLoginBtn" Content="登录" Style="{StaticResource FluentButton}"
@@ -97,7 +105,7 @@
                             <Button x:Name="SyncNowBtn" Content="同步服务器到本地" Style="{StaticResource FluentButtonSecondary}"
                                     Padding="14,5" FontSize="12" Margin="0,8,0,0" Click="OnSyncNow" Visibility="Collapsed"/>
                             <TextBlock Text="本地删除只影响本机（其他设备不知情，手动同步可找回）；彻底删除会同步到所有设备。点此按钮全量拉取服务器数据：应用其他设备的彻底删除，并找回本机本地删除的条目。"
-                                       FontSize="11" Foreground="#888888" TextWrapping="Wrap" LineHeight="16" Margin="0,6,0,0"/>
+                                       FontSize="11" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" LineHeight="16" Margin="0,6,0,0"/>
                             <TextBlock x:Name="SyncStatusText" FontSize="12" Foreground="#C55A11"
                                        TextWrapping="Wrap" LineHeight="18" Margin="0,8,0,0"/>
                         </StackPanel>

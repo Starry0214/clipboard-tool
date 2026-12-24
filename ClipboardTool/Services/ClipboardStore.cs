@@ -1,8 +1,12 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace ClipboardTool;
+
+/// <summary>入库结果：Added=新增；Duplicate=同内容已存在（已移顶/来源升级）；Failed=哈希计算失败（文件不可读等）。</summary>
+public enum ClipboardAddResult { Added, Duplicate, Failed }
 
 /// <summary>SQLite 持久化：写入、查询、裁剪、置顶保护。内部以 _dbLock 串行化访问，可安全跨线程调用。</summary>
 public sealed class ClipboardStore : IDisposable
@@ -71,6 +75,39 @@ public sealed class ClipboardStore : IDisposable
 
     public int MaxEntries { get; set; } = 500;
 
+    /// <summary>解析条目的文件路径列表：files=反序列化 JSON 数组（异常/空兜底空数组）；file=单元素 [Content]（非空时）；其余类型空数组。</summary>
+    public static string[] ParseFilePaths(Entry e) => ParseFilePaths(e.Type, e.Content);
+
+    public static string[] ParseFilePaths(string type, string content)
+    {
+        if (type == "files")
+        {
+            if (string.IsNullOrWhiteSpace(content))
+                return Array.Empty<string>();
+            try
+            {
+                var paths = JsonSerializer.Deserialize<string[]>(content);
+                return paths is null ? Array.Empty<string>() : paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
+            }
+            catch (JsonException)
+            {
+                return Array.Empty<string>();
+            }
+        }
+        if (type == "file")
+            return string.IsNullOrEmpty(content) ? Array.Empty<string>() : new[] { content };
+        return Array.Empty<string>();
+    }
+
+    /// <summary>多文件组的列表显示文案：首个文件名 + 等 N 个文件（单个只显示文件名，空组占位）。</summary>
+    public static string FormatFilesDisplay(string[] paths)
+    {
+        if (paths is not { Length: > 0 })
+            return "[空文件组]";
+        var first = Path.GetFileName(paths[0]);
+        return paths.Length == 1 ? first : $"{first} 等 {paths.Length} 个文件";
+    }
+
     /// <summary>原图保存为 PNG 文件（图片不再以 BLOB 入库），返回文件路径。
     /// 文件名用时间戳（可读，列表显示名称时避免 UUID 哈希值）；同一秒多张图追加 (1)/(2) 后缀。</summary>
     public string SaveImageFile(byte[] png)
@@ -107,24 +144,40 @@ public sealed class ClipboardStore : IDisposable
     }
 
     /// <summary>本机捕获入库。按内容哈希去重（文本/文件按内容、图片按像素字节），重复则刷新时间并移顶。返回是否新增（去重时返回 false）。</summary>
-    public bool Add(Entry e) => AddCore(e, upgradeSourceOnDedup: false);
+    public bool Add(Entry e) => AddCore(e, upgradeSourceOnDedup: false) == ClipboardAddResult.Added;
 
     /// <summary>同步远端条目入库。与 Add 相同，但命中已有同内容条目（去重）时把来源升级为 phone——
     /// 2026-09-20 修复：本机先复制、手机端再回传同内容时，旧逻辑只 Touch 并丢弃远端来源，
     /// 列表上完全看不出这条是手机同步过来的（实测手机端 47 条内容里 12 条命中此路径、全部没有「手机」标记）。
     /// 单向 local→phone，不会把已标 phone 的条目降回 local。</summary>
-    public bool AddRemote(Entry e) => AddCore(e, upgradeSourceOnDedup: true);
+    public bool AddRemote(Entry e) => AddCore(e, upgradeSourceOnDedup: true) == ClipboardAddResult.Added;
 
-    private bool AddCore(Entry e, bool upgradeSourceOnDedup)
+    /// <summary>本机入库并区分“重复去重”与“失败”，避免调用方在失败后重复计算整组哈希或把失败误判为去重。</summary>
+    public ClipboardAddResult AddDetailed(Entry e) => AddCore(e, upgradeSourceOnDedup: false);
+
+    /// <summary>远端入库并区分新增、重复（已升级来源）与失败，供同步接收判断是否推进 lastSeq。</summary>
+    public ClipboardAddResult AddRemoteDetailed(Entry e) => AddCore(e, upgradeSourceOnDedup: true);
+
+    private ClipboardAddResult AddCore(Entry e, bool upgradeSourceOnDedup)
     {
         var hash = ComputeHash(e);
         if (hash is null)
-            return false; // 文件不可读：不建坏条目（不降级路径哈希）
+            return ClipboardAddResult.Failed; // 文件不可读：不建坏条目（不降级路径哈希）
         var fileSize = e.FileSize;
-        if (fileSize <= 0 && e.Type is "file" or "image")
+        if (fileSize <= 0 && e.Type is "file" or "image" or "files")
         {
             if (e.Type == "image" && e.Image is not null)
                 fileSize = e.Image.Length;
+            else if (e.Type == "files")
+            {
+                // 多文件组：累加所有存在文件的长度（单个 IOException 忽略）
+                foreach (var path in ParseFilePaths(e))
+                {
+                    try { if (File.Exists(path)) fileSize += new FileInfo(path).Length; }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
             else if (!string.IsNullOrEmpty(e.Content) && File.Exists(e.Content))
                 try { fileSize = new FileInfo(e.Content).Length; } catch (IOException) { }
         }
@@ -137,7 +190,7 @@ public sealed class ClipboardStore : IDisposable
                 Touch(hash);
                 if (upgradeSourceOnDedup && e.Source == "phone")
                     SetSourceByHashCore(hash, "phone");
-                return false;
+                return ClipboardAddResult.Duplicate;
             }
 
             using var cmd = _conn.CreateCommand();
@@ -159,7 +212,7 @@ public sealed class ClipboardStore : IDisposable
             e.Id = Convert.ToInt64(cmd.ExecuteScalar());
 
             TrimCore();
-            return true;
+            return ClipboardAddResult.Added;
         }
     }
 
@@ -186,6 +239,31 @@ public sealed class ClipboardStore : IDisposable
             {
                 return null; // 文件不可读（被占用/已删除）：跳过，不建坏条目
             }
+        }
+        if (e.Type == "files")
+        {
+            // 多文件组哈希：逐文件 SHA256(字节) 取小写 hex → 按字典序升序（不去重）→
+            // 以 \n 拼接后取 SHA256("files\0" + joined)，大写 hex 入库（跨端发送时小写化）
+            var paths = ParseFilePaths(e);
+            if (paths.Length == 0)
+                return null;
+            var itemHashes = new string[paths.Length];
+            for (var i = 0; i < paths.Length; i++)
+            {
+                try
+                {
+                    // FileShare.ReadWrite：与单文件一致，兼容 WPS 等以 ReadWrite + FileShare.Read 打开的文件
+                    using var fs = new FileStream(paths[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    itemHashes[i] = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+                }
+                catch (Exception)
+                {
+                    return null; // 任意文件不可读：整组不入库，不降级路径哈希
+                }
+            }
+            Array.Sort(itemHashes, StringComparer.Ordinal);
+            var joined = string.Join("\n", itemHashes);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("files\0" + joined)));
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(e.Type + "\u0000" + e.Content)));
     }
@@ -236,6 +314,19 @@ public sealed class ClipboardStore : IDisposable
         }
     }
 
+    /// <summary>更新入库内容哈希（多文件组上传成功后，按实际已上传字节刷新组哈希，保证后续删除/置顶与远端一致）。</summary>
+    public void UpdateHash(long id, string hash)
+    {
+        lock (_dbLock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE entries SET hash = $hash WHERE id = $id";
+            cmd.Parameters.AddWithValue("$hash", hash);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
     /// <summary>裁剪超出上限的最旧非置顶条目，并清理被删条目的图片/同步文件。降低上限后由调用方显式触发。</summary>
     public void Trim()
     {
@@ -249,15 +340,15 @@ public sealed class ClipboardStore : IDisposable
         using (var sel = _conn.CreateCommand())
         {
             sel.CommandText = """
-                SELECT content FROM entries
-                WHERE pinned = 0 AND type IN ('image', 'file') AND id NOT IN (
+                SELECT type, content FROM entries
+                WHERE pinned = 0 AND type IN ('image', 'file', 'files') AND id NOT IN (
                     SELECT id FROM entries ORDER BY pinned DESC, created_at DESC LIMIT $max
                 )
                 """;
             sel.Parameters.AddWithValue("$max", Math.Max(MaxEntries, 1));
             using var reader = sel.ExecuteReader();
             while (reader.Read())
-                files.Add(reader.GetString(0));
+                files.AddRange(ParseFilePaths(reader.GetString(0), reader.GetString(1)));
         }
 
         using var cmd = _conn.CreateCommand();
@@ -290,8 +381,16 @@ public sealed class ClipboardStore : IDisposable
             }
             if (!string.IsNullOrEmpty(type))
             {
-                where.Add("type = $type");
-                cmd.Parameters.AddWithValue("$type", type);
+                if (type == "file")
+                {
+                    // 「文件」筛选同时包含单文件 file 与多文件组 files（不新增第 4 个分类 Tab）
+                    where.Add("type IN ('file', 'files')");
+                }
+                else
+                {
+                    where.Add("type = $type");
+                    cmd.Parameters.AddWithValue("$type", type);
+                }
             }
             if (!string.IsNullOrEmpty(source))
             {
@@ -316,6 +415,7 @@ public sealed class ClipboardStore : IDisposable
                     // 图片/文件条目只显示文件名（完整路径在 Content，预览/打开时用）
                     DisplayContent = entryType switch
                     {
+                        "files" => FormatFilesDisplay(ParseFilePaths("files", content)),
                         "image" or "file" => Path.GetFileName(content),
                         _ => content.Length > 200 ? content[..200] : content,
                     },
@@ -362,7 +462,8 @@ public sealed class ClipboardStore : IDisposable
     }
 
     /// <summary>查询图片扩展名的文件条目（历史误分类自愈用）：返回 (id, content 源路径)。
-    /// 1.4.12 前本机复制图片文件（资源管理器/微信/EpointMsg 只带 FileDrop 无位图）会误归 file。</summary>
+    /// 1.4.12 前本机复制图片文件（资源管理器/微信/EpointMsg 只带 FileDrop 无位图）会误归 file。
+    /// 仅返回单一路径的 file 条目；files 多文件组 content 是 JSON 数组，不参与该单图改判。</summary>
     public List<(long Id, string Content)> GetFileImageEntries()
     {
         var list = new List<(long, string)>();
@@ -495,16 +596,16 @@ public sealed class ClipboardStore : IDisposable
 
     public void Delete(long id)
     {
-        string? file = null;
+        var files = new List<string>();
         lock (_dbLock)
         {
             using (var sel = _conn.CreateCommand())
             {
-                sel.CommandText = "SELECT content FROM entries WHERE id = $id AND type IN ('image', 'file')";
+                sel.CommandText = "SELECT type, content FROM entries WHERE id = $id AND type IN ('image', 'file', 'files')";
                 sel.Parameters.AddWithValue("$id", id);
-                var v = sel.ExecuteScalar();
-                if (v is string s)
-                    file = s;
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                    files.AddRange(ParseFilePaths(reader.GetString(0), reader.GetString(1)));
             }
 
             using var cmd = _conn.CreateCommand();
@@ -513,7 +614,8 @@ public sealed class ClipboardStore : IDisposable
             cmd.ExecuteNonQuery();
         }
 
-        TryDeleteFile(file);
+        foreach (var f in files)
+            TryDeleteFile(f);
     }
 
     /// <summary>按内容哈希删除条目（跨端同步删除用），并清理图片/同步文件。
@@ -525,11 +627,11 @@ public sealed class ClipboardStore : IDisposable
         {
             using (var sel = _conn.CreateCommand())
             {
-                sel.CommandText = "SELECT content FROM entries WHERE hash = $hash COLLATE NOCASE AND type IN ('image', 'file')";
+                sel.CommandText = "SELECT type, content FROM entries WHERE hash = $hash COLLATE NOCASE AND type IN ('image', 'file', 'files')";
                 sel.Parameters.AddWithValue("$hash", hash);
                 using var reader = sel.ExecuteReader();
                 while (reader.Read())
-                    files.Add(reader.GetString(0));
+                    files.AddRange(ParseFilePaths(reader.GetString(0), reader.GetString(1)));
             }
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = "DELETE FROM entries WHERE hash = $hash COLLATE NOCASE";
@@ -548,10 +650,10 @@ public sealed class ClipboardStore : IDisposable
         {
             using (var sel = _conn.CreateCommand())
             {
-                sel.CommandText = "SELECT content FROM entries WHERE pinned = 0 AND type IN ('image', 'file')";
+                sel.CommandText = "SELECT type, content FROM entries WHERE pinned = 0 AND type IN ('image', 'file', 'files')";
                 using var reader = sel.ExecuteReader();
                 while (reader.Read())
-                    files.Add(reader.GetString(0));
+                    files.AddRange(ParseFilePaths(reader.GetString(0), reader.GetString(1)));
             }
 
             using var cmd = _conn.CreateCommand();
@@ -616,22 +718,30 @@ public sealed class ClipboardStore : IDisposable
         lock (_dbLock)
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = "SELECT content FROM entries WHERE type IN ('image', 'file')";
+            cmd.CommandText = "SELECT type, content FROM entries WHERE type IN ('image', 'file', 'files')";
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
-                if (reader.GetString(0) is { Length: > 0 } path)
-                    referenced.Add(path);
+                foreach (var path in ParseFilePaths(reader.GetString(0), reader.GetString(1)))
+                {
+                    try { referenced.Add(Path.GetFullPath(path)); }
+                    catch (Exception) { }
+                }
         }
         foreach (var dir in new[] { _imagesDir, Path.Combine(Path.GetDirectoryName(_imagesDir)!, "files") })
         {
             if (!Directory.Exists(dir))
                 continue;
             foreach (var f in Directory.EnumerateFiles(dir))
-                if (!referenced.Contains(f))
+            {
+                string full;
+                try { full = Path.GetFullPath(f); }
+                catch (Exception) { continue; }
+                if (!referenced.Contains(full))
                 {
-                    try { File.Delete(f); }
+                    try { File.Delete(full); }
                     catch (IOException) { }
                 }
+            }
         }
     }
 

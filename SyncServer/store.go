@@ -257,12 +257,21 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 				hash = h
 			}
 		}
+	case "clip_files":
+		// 多文件组：整组哈希由 payload.groupHash 携带；统一小写 hex 写入 messages.hash，
+		// 与 delete/pin 的小写 hash 在 SQLite 默认 BINARY 排序规则下才能匹配。
+		var p struct {
+			GroupHash string `json:"groupHash"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.GroupHash != "" {
+			hash = strings.ToLower(p.GroupHash)
+		}
 	case "delete", "pin":
 		var p struct {
 			Hash string `json:"hash"`
 		}
 		if json.Unmarshal(payload, &p) == nil && p.Hash != "" {
-			hash = p.Hash
+			hash = strings.ToLower(p.Hash)
 		}
 	}
 	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload, hash) VALUES(?, ?, ?, ?, ?, ?, ?)`,
@@ -326,6 +335,7 @@ func (s *Store) MediaHash(userID, mediaID int64) (string, bool) {
 
 // UpsertPin 置顶/取消置顶（幂等，按 user_id+hash 维度）。
 func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
+	hash = strings.ToLower(hash)
 	_, err := s.db.Exec(`INSERT INTO pins(user_id, hash, pinned, updated_at) VALUES(?, ?, ?, ?)
 		ON CONFLICT(user_id, hash) DO UPDATE SET pinned = excluded.pinned, updated_at = excluded.updated_at`,
 		userID, hash, pinned, time.Now().UnixMilli())
@@ -334,7 +344,7 @@ func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
 
 // DeletePin 彻底删除置顶条目时移除其置顶标记（软删除，内容由 cleanup 清除）。
 func (s *Store) DeletePin(userID int64, hash string) error {
-	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, hash)
+	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, strings.ToLower(hash))
 	return err
 }
 
@@ -366,7 +376,7 @@ func (s *Store) AllUserIDs() ([]int64, error) {
 // 所有 SQL 均带 user_id，严格用户隔离；置顶内容（pins.pinned=1）永不清理。
 func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	// 1) 被 delete 记录标记的内容消息（delete 记录的 hash 存于 messages.hash 列）
-	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file','clip_files')
 		AND hash IN (SELECT hash FROM messages WHERE user_id = ? AND type = 'delete')`, userID, userID)
 	if err != nil {
 		return 0, err
@@ -374,7 +384,7 @@ func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	n, _ := res.RowsAffected()
 
 	// 2) 最近一次 clear 时间点之前的非置顶内容消息
-	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file','clip_files')
 		AND ts <= (SELECT COALESCE(MAX(ts), 0) FROM messages WHERE user_id = ? AND type = 'clear')
 		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, userID, userID)
 	if err != nil {
@@ -392,10 +402,28 @@ func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	k, _ := res.RowsAffected()
 	n += k
 
-	// 4) 无引用且超期的 media（被现存 clip_image/clip_file 消息引用的保留；内容消息已删则引用消失）
-	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ? AND id NOT IN (
-		SELECT DISTINCT CAST(json_extract(payload, '$.mediaId') AS INTEGER)
-		FROM messages WHERE user_id = ? AND type IN ('clip_image', 'clip_file'))`, userID, olderThan, userID)
+	// 4) 无引用且超期的 media（被现存 clip_image/clip_file/clip_files 消息引用的保留；内容消息已删则引用消失）
+	// clip_files 的 mediaId 位于 payload.items[].mediaId；json_each 只展开对象数组元素：
+	// items 为非数组或含非对象标量时跳过该条，避免异常 payload 让整轮 media 回收报 malformed JSON。
+	// CTE 一次性汇总仍存活的引用 ID（排除 NULL），避免每个超期 media 行重复扫描全部 messages。
+	res, err = s.db.Exec(`WITH referenced_media(id) AS (
+		SELECT DISTINCT CAST(json_extract(m.payload, '$.mediaId') AS INTEGER)
+		FROM messages m
+		WHERE m.user_id = ? AND m.type IN ('clip_image', 'clip_file')
+			AND json_valid(m.payload) AND json_type(m.payload) = 'object'
+		UNION
+		SELECT DISTINCT CAST(json_extract(j.value, '$.mediaId') AS INTEGER)
+		FROM messages m, json_each(
+			CASE WHEN m.type = 'clip_files' THEN
+				CASE WHEN json_valid(m.payload) THEN
+					CASE WHEN json_type(m.payload) = 'object' THEN
+						CASE WHEN json_type(m.payload, '$.items') = 'array' THEN m.payload ELSE '{}' END
+					ELSE '{}' END
+				ELSE '{}' END
+			ELSE '{}' END, '$.items') j
+		WHERE m.user_id = ? AND m.type = 'clip_files' AND j.type = 'object')
+		DELETE FROM media WHERE user_id = ? AND created_at < ?
+			AND id NOT IN (SELECT id FROM referenced_media WHERE id IS NOT NULL)`, userID, userID, userID, olderThan)
 	if err != nil {
 		return 0, err
 	}

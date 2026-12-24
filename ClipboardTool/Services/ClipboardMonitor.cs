@@ -2,6 +2,8 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 
 namespace ClipboardTool;
 
@@ -24,9 +26,16 @@ public sealed class ClipboardMonitor
     public event Action<Entry>? EntryCaptured;
 
     private readonly System.Windows.Threading.DispatcherTimer _retryTimer;
-    private string? _retryPath;
+    private string[]? _retryPaths;
     private int _retryCount;
     private const int MaxFileRetries = 5; // 文件被占用/OneDrive 云占位时最多重试次数
+
+    // 路径数组 JSON 保留中文等非 ASCII 原字符（只转义引号/反斜杠等必需字符），
+    // 列表关键词搜索的 content LIKE 才能直接命中组内中文文件名。
+    private static readonly JsonSerializerOptions FilePathJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public ClipboardMonitor(ClipboardStore store)
     {
@@ -100,7 +109,8 @@ public sealed class ClipboardMonitor
         // 图片优先：资源管理器复制图片时剪贴板同时含 Bitmap 与 FileDrop，按图片保存并保留原名。
         // FileDrop 指向真实图片文件时优先读原始文件字节入库（保原画质、哈希与文件一致，
         // 且微信等来源应用连发多次剪贴板更新时都命中同一哈希，不再产生 file+image 重复条目）
-        if (data.GetDataPresent(DataFormats.Bitmap))
+        // 多文件（>=2）即使剪贴板同时带 Bitmap（如框选含图片）也跳过位图分支，交给 FileDrop 按组入库
+        if (data.GetDataPresent(DataFormats.Bitmap) && dropFiles is not { Length: > 1 })
         {
             if (dropFiles is { Length: 1 } && IsImageExt(dropFiles[0]) && File.Exists(dropFiles[0])
                 && TryCaptureImageFile(dropFiles[0]))
@@ -143,31 +153,55 @@ public sealed class ClipboardMonitor
         // 文本优先会把文件误存成文本条目（2026-08-20 实测 WPS 复制 docx 只存了文件名）
         if (dropFiles is { Length: > 0 })
         {
+            if (dropFiles.Length == 1)
             {
-                // 图片文件化复制（资源管理器/微信/新点E消息复制图片文件时剪贴板常只有 FileDrop 没有位图）：
-                // 单文件且是图片扩展名 → 读原文件按图片入库并生成缩略图，避免误归"文件"分类、列表无预览
-                if (dropFiles.Length == 1 && IsImageExt(dropFiles[0])
-                    && File.Exists(dropFiles[0]) && TryCaptureImageFile(dropFiles[0]))
-                    return;
-                var files = dropFiles;
-                long fsize = 0;
-                try { if (File.Exists(files[0])) fsize = new FileInfo(files[0]).Length; } catch (IOException) { }
-                var entry = new Entry { Type = "file", Content = files[0], FileSize = fsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
-                if (_store.Add(entry))
-                {
-                    EntryCaptured?.Invoke(entry);
-                    Log.Info($"捕获文件 {files[0]}");
-                }
-                else if (File.Exists(files[0]) && !IsFileReadable(files[0]))
-                {
-                    // 文件存在但暂不可读（被占用/OneDrive 云占位）：静默跳过会让用户以为没捕获到，安排重试
-                    Log.Info($"捕获文件暂不可读，安排重试: {files[0]}");
-                    ScheduleFileRetry(files[0]);
-                }
-                else
-                {
-                    Log.Info($"捕获文件已存在（去重移顶）: {files[0]}");
-                }
+                CaptureSingleFile(dropFiles[0]);
+                return;
+            }
+
+            // 多选（>=2）：只保留常规文件（目录/不存在项/重复路径忽略并记日志），保持原顺序
+            var rawCount = dropFiles.Length;
+            var ignoredDirs = dropFiles.Where(Directory.Exists).ToArray();
+            var paths = dropFiles.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (ignoredDirs.Length > 0)
+                Log.Info($"捕获多文件忽略目录 {ignoredDirs.Length} 个: {string.Join("; ", ignoredDirs)}");
+            var nonFileIgnored = rawCount - paths.Length - ignoredDirs.Length;
+            if (nonFileIgnored > 0)
+                Log.Info($"捕获多文件忽略不存在项/重复项 {nonFileIgnored} 个（原始 {rawCount} 项）");
+
+            if (paths.Length == 0)
+            {
+                Log.Info($"捕获多文件跳过：无常规文件（原始 {rawCount} 项，其中目录 {ignoredDirs.Length} 个）");
+                return;
+            }
+            if (paths.Length == 1)
+            {
+                // 过滤后只剩 1 个常规文件：复用单文件/图片原路径
+                CaptureSingleFile(paths[0]);
+                return;
+            }
+
+            var entry = new Entry
+            {
+                Type = "files",
+                Content = JsonSerializer.Serialize(paths, FilePathJsonOptions),
+                FileSize = SumFileSizes(paths),
+                CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            };
+            if (_store.Add(entry))
+            {
+                EntryCaptured?.Invoke(entry);
+                Log.Info($"捕获多文件({paths.Length}个): {Path.GetFileName(paths[0])} 等");
+            }
+            else if (paths.Any(p => File.Exists(p) && !IsFileReadable(p)))
+            {
+                // 存在暂不可读文件（被占用/OneDrive 云占位）：Add 不建坏条目，安排整组重试
+                Log.Info($"捕获多文件暂不可读，安排整组重试({paths.Length}个): {Path.GetFileName(paths[0])} 等");
+                ScheduleFileRetry(paths);
+            }
+            else
+            {
+                Log.Info($"捕获多文件已存在（去重移顶）: {Path.GetFileName(paths[0])} 等 {paths.Length} 个文件");
             }
             return;
         }
@@ -200,10 +234,50 @@ public sealed class ClipboardMonitor
         }
     }
 
-    /// <summary>文件被占用/云占位时延迟重试捕获（最多 MaxFileRetries 次，每次间隔 1.5s）。</summary>
-    private void ScheduleFileRetry(string path)
+    /// <summary>单文件捕获（dropFiles 仅 1 项，或多选过滤后仅剩 1 个常规文件）：图片按图片入库，其余按 file。</summary>
+    private void CaptureSingleFile(string path)
     {
-        _retryPath = path;
+        // 图片文件化复制（资源管理器/微信/新点E消息复制图片文件时剪贴板常只有 FileDrop 没有位图）：
+        // 单文件且是图片扩展名 → 读原文件按图片入库并生成缩略图，避免误归"文件"分类、列表无预览
+        if (IsImageExt(path) && File.Exists(path) && TryCaptureImageFile(path))
+            return;
+        long fsize = 0;
+        try { if (File.Exists(path)) fsize = new FileInfo(path).Length; } catch (IOException) { }
+        var entry = new Entry { Type = "file", Content = path, FileSize = fsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+        if (_store.Add(entry))
+        {
+            EntryCaptured?.Invoke(entry);
+            Log.Info($"捕获文件 {path}");
+        }
+        else if (File.Exists(path) && !IsFileReadable(path))
+        {
+            // 文件存在但暂不可读（被占用/OneDrive 云占位）：静默跳过会让用户以为没捕获到，安排重试
+            Log.Info($"捕获文件暂不可读，安排重试: {path}");
+            ScheduleFileRetry(path);
+        }
+        else
+        {
+            Log.Info($"捕获文件已存在（去重移顶）: {path}");
+        }
+    }
+
+    /// <summary>累加组内存在文件的字节数（单个 IOException 忽略）。</summary>
+    private static long SumFileSizes(string[] paths)
+    {
+        long total = 0;
+        foreach (var p in paths)
+        {
+            try { if (File.Exists(p)) total += new FileInfo(p).Length; }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return total;
+    }
+
+    /// <summary>文件被占用/云占位时延迟重试捕获（最多 MaxFileRetries 次，每次间隔 1.5s）。单文件传 [path]，多文件整组传 paths。</summary>
+    private void ScheduleFileRetry(params string[] paths)
+    {
+        _retryPaths = paths;
         _retryCount = 0;
         _retryTimer.Stop();
         _retryTimer.Start();
@@ -212,29 +286,68 @@ public sealed class ClipboardMonitor
     private void RetryFileCapture()
     {
         _retryTimer.Stop();
-        if (_retryPath is null)
+        if (_retryPaths is not { Length: > 0 })
             return;
-        var path = _retryPath;
-        // 重试时补判图片文件（OneDrive 占位落地后可能是图片）：能按图片入库就按图片
-        if (IsImageExt(path) && File.Exists(path) && TryCaptureImageFile(path))
+        var paths = _retryPaths;
+        if (paths.Length == 1)
         {
-            _retryPath = null;
+            var path = paths[0];
+            // 重试时补判图片文件（OneDrive 占位落地后可能是图片）：能按图片入库就按图片
+            if (IsImageExt(path) && File.Exists(path) && TryCaptureImageFile(path))
+            {
+                _retryPaths = null;
+                return;
+            }
+            long rsize = 0;
+            try { if (File.Exists(path)) rsize = new FileInfo(path).Length; } catch (IOException) { }
+            var entry = new Entry { Type = "file", Content = path, FileSize = rsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+            if (_store.Add(entry))
+            {
+                _retryPaths = null;
+                EntryCaptured?.Invoke(entry);
+                Log.Info($"捕获文件（重试成功） {path}");
+                return;
+            }
+            if (++_retryCount >= MaxFileRetries)
+            {
+                Log.Info($"捕获文件重试放弃（文件仍不可读）: {path}");
+                _retryPaths = null;
+                return;
+            }
+            _retryTimer.Start();
             return;
         }
-        long rsize = 0;
-        try { if (File.Exists(path)) rsize = new FileInfo(path).Length; } catch (IOException) { }
-        var entry = new Entry { Type = "file", Content = path, FileSize = rsize, CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
-        if (_store.Add(entry))
+
+        // 多文件组重试：整组只尝试入库一次，用三态结果区分新增/重复/失败；
+        // 避免命中去重时在 UI 线程再次计算整组 SHA-256，也避免把失败误判为重复。
+        var groupEntry = new Entry
         {
-            _retryPath = null;
-            EntryCaptured?.Invoke(entry);
-            Log.Info($"捕获文件（重试成功） {path}");
-            return;
+            Type = "files",
+            Content = JsonSerializer.Serialize(paths, FilePathJsonOptions),
+            FileSize = SumFileSizes(paths),
+            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+        };
+        switch (_store.AddDetailed(groupEntry))
+        {
+            case ClipboardAddResult.Added:
+            {
+                _retryPaths = null;
+                EntryCaptured?.Invoke(groupEntry);
+                Log.Info($"捕获多文件（重试成功，{paths.Length}个）: {Path.GetFileName(paths[0])} 等");
+                return;
+            }
+            case ClipboardAddResult.Duplicate:
+            {
+                // 入库已 Touch 移顶：不再重试
+                _retryPaths = null;
+                Log.Info($"捕获多文件已存在（去重移顶）: {Path.GetFileName(paths[0])} 等 {paths.Length} 个文件");
+                return;
+            }
         }
         if (++_retryCount >= MaxFileRetries)
         {
-            Log.Info($"捕获文件重试放弃（文件仍不可读）: {path}");
-            _retryPath = null;
+            Log.Info($"捕获多文件重试放弃（仍有文件不可读，{paths.Length}个）: {Path.GetFileName(paths[0])} 等");
+            _retryPaths = null;
             return;
         }
         _retryTimer.Start();

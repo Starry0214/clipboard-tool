@@ -41,6 +41,9 @@ public partial class MainWindow : Window
                 case "text":
                     (_textPreview ??= new TextPreviewWindow()).ShowText(entry);
                     break;
+                case "files":
+                    OpenFileGroup(entry);
+                    break;
                 default:
                     OpenFile(entry.Content, entry.Id);
                     break;
@@ -135,6 +138,25 @@ public partial class MainWindow : Window
     /// <summary>用系统默认程序打开文件（数据目录内副本先复制到临时目录，防 WPS 等默认程序重存改写）。</summary>
     private static void OpenFile(string path, long entryId = 0) => FileOpener.Open(path, entryId);
 
+    /// <summary>多文件组双击：打开组内第一个文件；空组或首文件缺失时给出简洁提示。</summary>
+    private static void OpenFileGroup(Entry entry)
+    {
+        var paths = ClipboardStore.ParseFilePaths(entry);
+        if (paths.Length == 0)
+        {
+            MessageBox.Show("文件组为空，无法打开。", "剪贴板助手", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var first = paths[0];
+        if (string.IsNullOrWhiteSpace(first) || !File.Exists(first))
+        {
+            MessageBox.Show("组内首个文件已不存在或不是常规文件，无法打开。", "剪贴板助手",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        OpenFile(first, entry.Id);
+    }
+
     private void OnPin(object sender, RoutedEventArgs e)
     {
         if (HistoryList.SelectedItem is not Entry entry)
@@ -187,7 +209,7 @@ public partial class MainWindow : Window
             if (cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
                 pin.Header = entry.Pinned ? "取消置顶" : "置顶";
             var sync = (Application.Current as App)?.SyncService;
-            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
+            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image" or "files";
             foreach (var item in cm.Items)
             {
                 if (item is MenuItem mi && mi.Tag as string == "sync")
