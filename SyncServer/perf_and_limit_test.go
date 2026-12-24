@@ -226,3 +226,63 @@ func TestWSBroadcastUsesMessageByID(t *testing.T) {
 		t.Fatalf("unexpected broadcast message: %+v", env)
 	}
 }
+
+func TestDeleteMessagesByHashNoDeadlockSingleConn(t *testing.T) {
+	_, s := newTestApp(t)
+	uid, _ := s.CreateUser("alice", "hash")
+	did, _ := s.CreateDevice(uid, "pc", "tokhash")
+
+	imgTarget := []byte{0x89, 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03}
+	imgKeep := []byte{0x89, 0x50, 0x4E, 0x47, 0x09, 0x08, 0x07}
+	mTarget, err := s.InsertMedia(uid, imgTarget)
+	if err != nil {
+		t.Fatalf("InsertMedia target: %v", err)
+	}
+	mKeep, err := s.InsertMedia(uid, imgKeep)
+	if err != nil {
+		t.Fatalf("InsertMedia keep: %v", err)
+	}
+	if _, err := s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d}`, mTarget))); err != nil {
+		t.Fatalf("InsertMessage target: %v", err)
+	}
+	if _, err := s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d}`, mKeep))); err != nil {
+		t.Fatalf("InsertMessage keep: %v", err)
+	}
+
+	type res struct {
+		n   int64
+		err error
+	}
+	ch := make(chan res, 1)
+	targetHash := hashBytes(imgTarget)
+	go func() {
+		n, err := s.DeleteMessagesByHash(uid, targetHash)
+		ch <- res{n: n, err: err}
+	}()
+
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("DeleteMessagesByHash err: %v", r.err)
+		}
+		if r.n != 1 {
+			t.Fatalf("DeleteMessagesByHash deleted = %d, want 1", r.n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("DeleteMessagesByHash deadlocked under SetMaxOpenConns(1)")
+	}
+
+	msgs, err := s.MessagesSince(uid, 0)
+	if err != nil {
+		t.Fatalf("MessagesSince: %v", err)
+	}
+	if len(msgs) != 1 || !strings.Contains(string(msgs[0].Payload), fmt.Sprintf(`%d`, mKeep)) {
+		t.Fatalf("expected only keep message to remain, got %+v", msgs)
+	}
+	if _, err := s.GetMedia(uid, mTarget); err == nil {
+		t.Fatal("expected target media to be deleted")
+	}
+	if _, err := s.GetMedia(uid, mKeep); err != nil {
+		t.Fatalf("expected keep media to remain, got %v", err)
+	}
+}

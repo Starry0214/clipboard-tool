@@ -56,6 +56,40 @@ def test_source_contracts():
     # 4. XAML well-formedness
     for xaml in ("ClipboardTool/MainWindow.xaml", "ClipboardTool/OverlayWindow.xaml"):
         ET.parse(ROOT / xaml)
+    # 5. Audit fix regression assertions
+    del_fn_idx = store_go.index("func (s *Store) DeleteMessagesByHash")
+    del_fn = store_go[del_fn_idx:store_go.index("func (s *Store) countMediaRefs")]
+    assert del_fn.index("rows.Close()") < del_fn.index("s.GetMedia("), "rows.Close() must happen before s.GetMedia()"
+
+    main_xaml = (ROOT / "ClipboardTool/MainWindow.xaml").read_text(encoding="utf-8")
+    overlay_xaml = (ROOT / "ClipboardTool/OverlayWindow.xaml").read_text(encoding="utf-8")
+    assert 'Tag="sync"' in main_xaml and 'Tag="sync"' in overlay_xaml
+
+    main_cs = (ROOT / "ClipboardTool/MainWindow.xaml.cs").read_text(encoding="utf-8")
+    overlay_cs = (ROOT / "ClipboardTool/OverlayWindow.xaml.cs").read_text(encoding="utf-8")
+    assert 'mi.Tag as string == "sync"' in main_cs and 'mi.Tag as string == "sync"' in overlay_cs
+    assert 'StartsWith("同步")' not in main_cs and 'StartsWith("同步")' not in overlay_cs
+    assert "HistoryChanged +=" in main_cs and "HistoryChanged +=" in overlay_cs
+    assert "Dispatcher.BeginInvoke" in main_cs and "Dispatcher.BeginInvoke" in overlay_cs
+    assert "仅在 UI（STA）线程访问，非线程安全" in overlay_cs
+
+    for method in ["public void Delete(", "public void TouchById(", "public void CleanupOrphanFiles("]:
+        m_start = store_cs.index(method)
+        m_snippet = store_cs[m_start:m_start + 300]
+        assert "lock (_dbLock)" in m_snippet, f"{method} missing lock (_dbLock)"
+
+    assert "try" in sync_cs[sync_cs.index("ComputeSyncHash"):sync_cs.index("ApplyRemote")]
+
+    ls_kt = (ROOT / "Android/app/src/main/java/com/starry/clipboardtool/data/LocalStore.kt").read_text(encoding="utf-8")
+    assert "fun add(e: Entry): Long" in ls_kt
+    assert ls_kt.count("if (longest <= 0) return null") >= 2
+    assert "entry.copy(id = rowId)" in sync_kt
+
+    sc_kt = (ROOT / "Android/app/src/main/java/com/starry/clipboardtool/net/SyncClient.kt").read_text(encoding="utf-8")
+    assert "mediaTimeoutSeconds" in sc_kt
+    dl_fn = sc_kt[sc_kt.index("fun downloadMediaToFile"):sc_kt.index("suspend fun downloadMedia(")]
+    assert dl_fn.count("dest.delete()") >= 3
+
     print("[PASS] test_source_contracts")
 
 
