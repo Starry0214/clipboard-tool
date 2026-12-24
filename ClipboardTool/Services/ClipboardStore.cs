@@ -105,8 +105,16 @@ public sealed class ClipboardStore : IDisposable
         }
     }
 
-    /// <summary>新增条目。按内容哈希去重（文本/文件按内容、图片按像素字节），重复则刷新时间并移顶。返回是否新增（去重时返回 false）。</summary>
-    public bool Add(Entry e)
+    /// <summary>本机捕获入库。按内容哈希去重（文本/文件按内容、图片按像素字节），重复则刷新时间并移顶。返回是否新增（去重时返回 false）。</summary>
+    public bool Add(Entry e) => AddCore(e, upgradeSourceOnDedup: false);
+
+    /// <summary>同步远端条目入库。与 Add 相同，但命中已有同内容条目（去重）时把来源升级为 phone——
+    /// 2026-09-20 修复：本机先复制、手机端再回传同内容时，旧逻辑只 Touch 并丢弃远端来源，
+    /// 列表上完全看不出这条是手机同步过来的（实测手机端 47 条内容里 12 条命中此路径、全部没有「手机」标记）。
+    /// 单向 local→phone，不会把已标 phone 的条目降回 local。</summary>
+    public bool AddRemote(Entry e) => AddCore(e, upgradeSourceOnDedup: true);
+
+    private bool AddCore(Entry e, bool upgradeSourceOnDedup)
     {
         var hash = ComputeHash(e);
         if (hash is null)
@@ -114,6 +122,8 @@ public sealed class ClipboardStore : IDisposable
         if (ExistsByHash(hash))
         {
             Touch(hash);
+            if (upgradeSourceOnDedup && e.Source == "phone")
+                SetSourceByHash(hash, "phone");
             return false;
         }
 
@@ -177,6 +187,16 @@ public sealed class ClipboardStore : IDisposable
         cmd.CommandText = "UPDATE entries SET created_at = $created WHERE hash = $hash";
         cmd.Parameters.AddWithValue("$hash", hash);
         cmd.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>按内容哈希更新来源标记（同步去重时的 local→phone 单向升级用；同值不写）。</summary>
+    public void SetSourceByHash(string hash, string source)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "UPDATE entries SET source = $source WHERE hash = $hash AND source <> $source";
+        cmd.Parameters.AddWithValue("$hash", hash);
+        cmd.Parameters.AddWithValue("$source", source);
         cmd.ExecuteNonQuery();
     }
 

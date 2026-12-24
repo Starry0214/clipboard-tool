@@ -764,7 +764,7 @@ public sealed class SyncService : IDisposable
                     Source = m.OriginDeviceId == _settings.SyncDeviceId ? "local" : "phone",
                     CreatedAt = m.Ts > 0 ? m.Ts / 1000 : DateTimeOffset.UtcNow.ToUnixTimeSeconds(), // 服务器 ts 为毫秒，本地库用秒
                 };
-                _store.Add(entry);
+                _store.AddRemote(entry);
                 break;
             }
             case "clip_image" when m.MediaId is not null:
@@ -803,7 +803,7 @@ public sealed class SyncService : IDisposable
             Thumb = type == "image" ? MakeThumbBytes(bytes) : null,
             CreatedAt = m.Ts > 0 ? m.Ts / 1000 : DateTimeOffset.UtcNow.ToUnixTimeSeconds(), // 服务器 ts 为毫秒，本地库用秒
         };
-        if (!_store.Add(entry))
+        if (!_store.AddRemote(entry))
         {
             try { File.Delete(localPath); } catch (IOException) { } // 去重未新增时清理残留文件
         }
