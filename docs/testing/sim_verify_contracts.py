@@ -78,7 +78,7 @@ def test_source_contracts():
         m_snippet = store_cs[m_start:m_start + 300]
         assert "lock (_dbLock)" in m_snippet, f"{method} missing lock (_dbLock)"
 
-    assert "try" in sync_cs[sync_cs.index("ComputeSyncHash"):sync_cs.index("ApplyRemote")]
+    assert "try" in sync_cs[sync_cs.index("private string? ComputeSyncHash("):sync_cs.index("private async Task<bool> ApplyRemote(")]
 
     ls_kt = (ROOT / "Android/app/src/main/java/com/starry/clipboardtool/data/LocalStore.kt").read_text(encoding="utf-8")
     assert "fun add(e: Entry): Long" in ls_kt
