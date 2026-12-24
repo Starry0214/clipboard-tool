@@ -141,7 +141,7 @@
                                     <MenuItem Header="置顶" Click="OnCtxPin"/>
                                     <MenuItem Header="删除" Click="OnCtxDelete"/>
                                     <Separator x:Name="SyncMenuSep"/>
-                                    <MenuItem Header="同步到服务器" Click="OnSyncToServer"/>
+                                    <MenuItem Tag="sync" Header="同步到服务器" Click="OnSyncToServer"/>
                                 </ContextMenu>
                             </Grid.ContextMenu>
                             <Grid.ColumnDefinitions>

@@ -163,9 +163,12 @@ class SyncService(private val context: Context) {
             ClipboardEvents.suppressHash = null
             return
         }
-        AppState.store.add(entry)
+        val rowId = AppState.store.add(entry)
+        val saved = if (rowId > 0) entry.copy(id = rowId) else entry
         scope.launch {
-            upload(entry)
+            if (rowId > 0 || saved.id > 0) {
+                upload(saved)
+            }
         }
         main.post { onHistoryChanged() }
     }
@@ -295,7 +298,7 @@ class SyncService(private val context: Context) {
                     thumb = store.makeThumbFromFile(dest),
                     fileSize = dest.length(),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
-                if (!store.add(entry)) dest.delete()
+                if (store.add(entry) <= 0L) dest.delete()
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
             }
             "clip_file" -> {
@@ -308,7 +311,7 @@ class SyncService(private val context: Context) {
                 val entry = Entry(type = "file", content = dest.absolutePath, source = "pc",
                     fileSize = dest.length(),
                     createdAt = if (m.ts > 0) m.ts / 1000 else System.currentTimeMillis() / 1000)
-                if (!store.add(entry)) dest.delete()
+                if (store.add(entry) <= 0L) dest.delete()
                 if (writeClipboard) ClipboardEvents.writeClip(context, entry, store)
             }
         }

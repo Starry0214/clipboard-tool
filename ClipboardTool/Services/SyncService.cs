@@ -832,8 +832,15 @@ public sealed class SyncService : IDisposable
                 return Convert.ToHexString(SHA256.HashData(full.Image)).ToLowerInvariant();
             if (full is not null && !string.IsNullOrEmpty(full.Content) && File.Exists(full.Content))
             {
-                using var fs = new FileStream(full.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+                try
+                {
+                    using var fs = new FileStream(full.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
             }
             return null;
         }
@@ -842,8 +849,15 @@ public sealed class SyncService : IDisposable
             // 文件按内容字节哈希（与手机端一致）：流式计算避免大文件整份读入内存
             if (!File.Exists(entry.Content))
                 return null;
-            using var fs = new FileStream(entry.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            try
+            {
+                using var fs = new FileStream(entry.Content, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
         return null;
     }
