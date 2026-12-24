@@ -5,10 +5,14 @@ using System.Text.Json;
 
 namespace ClipboardTool;
 
+/// <summary>多文件组（clip_files）中的单个文件项（对应 payload.items[]，JSON 字段小写）。</summary>
+public sealed record SyncFileItem(long MediaId, string Name, long Size, string? Hash);
+
 /// <summary>同步服务器消息（WS 下行信封 / history 条目）。</summary>
 public sealed record SyncMessage(
     string Type, long OriginDeviceId, long Seq, long Ts,
-    string? Text, string? MediaId, string? Name, long Size, string? Hash = null, bool? Pinned = null);
+    string? Text, string? MediaId, string? Name, long Size, string? Hash = null, bool? Pinned = null,
+    string? GroupHash = null, List<SyncFileItem>? Items = null);
 
 /// <summary>
 /// 同步服务器客户端：注册/登录、媒体上传下载、历史拉取、WS 长连接（自动重连）。
@@ -280,11 +284,22 @@ public sealed class SyncClient : IDisposable
         }
     }
 
+    /// <summary>读取整数（兼容 JSON number 与字符串形式）。</summary>
+    private static long ParseInt64(JsonElement v)
+    {
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n))
+            return n;
+        if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out var s))
+            return s;
+        return 0;
+    }
+
     private static SyncMessage ParseMessage(JsonElement m)
     {
-        string? mediaId = null, name = null, text = null, hash = null;
+        string? mediaId = null, name = null, text = null, hash = null, groupHash = null;
         long size = 0;
         bool? pinned = null;
+        List<SyncFileItem>? items = null;
         if (m.TryGetProperty("payload", out var payload))
         {
             if (payload.ValueKind == JsonValueKind.Object)
@@ -292,9 +307,25 @@ public sealed class SyncClient : IDisposable
                 if (payload.TryGetProperty("text", out var t)) text = t.GetString();
                 if (payload.TryGetProperty("mediaId", out var id)) mediaId = id.GetRawText().Trim('"');
                 if (payload.TryGetProperty("name", out var n)) name = n.GetString();
-                if (payload.TryGetProperty("size", out var sz)) size = sz.GetInt64();
+                if (payload.TryGetProperty("size", out var sz)) size = ParseInt64(sz);
                 if (payload.TryGetProperty("hash", out var h)) hash = h.GetString();
                 if (payload.TryGetProperty("pinned", out var pn)) pinned = pn.GetBoolean();
+                // clip_files：组哈希（小写 hex）、整组总大小、逐文件媒体项
+                if (payload.TryGetProperty("groupHash", out var gh)) groupHash = gh.GetString();
+                if (payload.TryGetProperty("totalSize", out var totalSizeEl)) size = ParseInt64(totalSizeEl);
+                if (payload.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    items = new List<SyncFileItem>();
+                    foreach (var it in arr.EnumerateArray())
+                    {
+                        if (it.ValueKind != JsonValueKind.Object) continue;
+                        var mid = it.TryGetProperty("mediaId", out var mv) ? ParseInt64(mv) : 0;
+                        var nm = it.TryGetProperty("name", out var nv) ? nv.GetString() : null;
+                        var itemSize = it.TryGetProperty("size", out var sv) ? ParseInt64(sv) : 0;
+                        var ih = it.TryGetProperty("hash", out var hv) ? hv.GetString() : null;
+                        items.Add(new SyncFileItem(mid, nm ?? "", itemSize, ih));
+                    }
+                }
             }
             else if (payload.ValueKind == JsonValueKind.String)
             {
@@ -305,8 +336,8 @@ public sealed class SyncClient : IDisposable
             m.GetProperty("type").GetString() ?? "",
             m.TryGetProperty("originDeviceId", out var od) ? od.GetInt64() : 0,
             m.TryGetProperty("seq", out var sq) ? sq.GetInt64() : 0,
-            m.TryGetProperty("ts", out var ts) ? ts.GetInt64() : 0,
-            text, mediaId, name, size, hash, pinned);
+            m.TryGetProperty("ts", out var tsEl) ? tsEl.GetInt64() : 0,
+            text, mediaId, name, size, hash, pinned, groupHash, items);
     }
 
     /// <summary>建立 WS 长连接并进入读循环；断线自动退避重连直到取消。
@@ -407,6 +438,19 @@ public sealed class SyncClient : IDisposable
     public async Task<bool> SendClipAsync(string type, long mediaId, string name, long size)
     {
         return await SendMessageHttpAsync(JsonSerializer.Serialize(new { type, payload = new { mediaId, name, size } }));
+    }
+
+    /// <summary>发送多文件组消息（clip_files）：媒体已逐文件上传；字段严格按设计 §4.1 小写
+    /// （groupHash/totalSize/items/mediaId/name/size/hash），不能直接序列化 PascalCase record。</summary>
+    public Task<bool> SendClipFilesAsync(string groupHash, long totalSize, IReadOnlyList<SyncFileItem> items)
+    {
+        var payload = new
+        {
+            groupHash = groupHash.ToLowerInvariant(),
+            totalSize,
+            items = items.Select(i => new { mediaId = i.MediaId, name = i.Name, size = i.Size, hash = i.Hash }).ToArray(),
+        };
+        return SendMessageHttpAsync(JsonSerializer.Serialize(new { type = "clip_files", payload }));
     }
 
     /// <summary>发送跨端删除（hash 为内容哈希，服务器据此删消息并落 delete 记录）。失败可重试。</summary>

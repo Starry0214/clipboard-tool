@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace ClipboardTool;
@@ -25,6 +26,11 @@ public sealed class SyncService : IDisposable
     private readonly ClipboardMonitor _monitor;
     private readonly Settings _settings;
     private readonly string _filesDir;
+    // 与 ClipboardMonitor 捕获入库一致：中文文件名保留原字符，列表关键词搜索的 content LIKE 才能命中同步下来的多文件组。
+    private static readonly JsonSerializerOptions FilePathJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
     private SyncClient? _client;
     private CancellationTokenSource? _cts;
     private volatile bool _running;
@@ -69,6 +75,26 @@ public sealed class SyncService : IDisposable
     {
         if (entry.Image is not null)
             return entry.Image.Length;
+        if (entry.Type == "files")
+        {
+            // 多文件组：累加所有存在文件的大小；都不存在时回退入库记录（或调用方传入）的 FileSize
+            var paths = ClipboardStore.ParseFilePaths(entry);
+            long total = 0;
+            var found = false;
+            foreach (var path in paths)
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    continue;
+                try
+                {
+                    total += new FileInfo(path).Length;
+                    found = true;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return found ? total : entry.FileSize;
+        }
         if (!string.IsNullOrEmpty(entry.Content) && File.Exists(entry.Content))
         {
             try { return new FileInfo(entry.Content).Length; }
@@ -76,6 +102,12 @@ public sealed class SyncService : IDisposable
         }
         return entry.FileSize;
     }
+
+    /// <summary>日志用条目名称：多文件组用「首文件名 等 N 个文件」，其余用文件名。</summary>
+    private static string EntryDisplayName(Entry entry) =>
+        entry.Type == "files"
+            ? ClipboardStore.FormatFilesDisplay(ClipboardStore.ParseFilePaths(entry))
+            : Path.GetFileName(entry.Content);
 
     /// <summary>最近一次操作的状态文本（登录/注册失败原因等）。</summary>
     public string StatusText { get; private set; } = "";
@@ -324,13 +356,14 @@ public sealed class SyncService : IDisposable
                         break;
                     case "image":
                     case "file":
+                    case "files":
                         var size = GetEntryByteSize(entry);
                         if (size > AutoSyncMaxBytes)
                         {
                             _store.UpdateSyncState(entry.Id, SyncStateOversize);
                             entry.SyncState = SyncStateOversize;
                             entry.FileSize = size;
-                            Log.Info($"默认跳过 >25MiB 媒体自动同步: {entry.Type} {Path.GetFileName(entry.Content)} {size} 字节");
+                            Log.Info($"默认跳过 >25MiB 媒体自动同步: {entry.Type} {EntryDisplayName(entry)} {size} 字节");
                             NotifyHistoryChanged();
                             break;
                         }
@@ -381,15 +414,23 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    private async Task<bool> UploadAndSendAsync(Entry entry, long? knownMediaId = null, bool ignoreSizeLimit = false)
+    private async Task<bool> UploadAndSendAsync(Entry entry, long? knownMediaId = null, bool ignoreSizeLimit = false,
+        IReadOnlyDictionary<string, SyncFileItem>? uploadedFiles = null)
     {
         var size = GetEntryByteSize(entry);
         if (!ignoreSizeLimit && size > AutoSyncMaxBytes)
         {
             _store.UpdateSyncState(entry.Id, SyncStateOversize);
             NotifyHistoryChanged();
-            Log.Info($"跳过 >25MiB 媒体自动同步/补传: {entry.Type} {Path.GetFileName(entry.Content)} {size} 字节");
+            Log.Info($"跳过 >25MiB 媒体自动同步/补传: {entry.Type} {EntryDisplayName(entry)} {size} 字节");
             return true; // 自动补传队列遇到历史遗留 25MB+ 条目时出队，避免后台偷跑
+        }
+        if (entry.Type == "files")
+        {
+            var filesResult = await UploadAndSendFilesAsync(entry, ignoreSizeLimit, uploadedFiles);
+            if (!filesResult.Ok && filesResult.PendingJson is not null)
+                EnqueueClip(filesResult.PendingJson);
+            return filesResult.Ok;
         }
 
         string? filePath = !string.IsNullOrEmpty(entry.Content) && File.Exists(entry.Content) ? entry.Content : null;
@@ -473,6 +514,165 @@ public sealed class SyncService : IDisposable
             EnqueueClip(ClipJson(entry, mediaId));
         Log.Error($"同步 clip_file 消息最终失败{(ignoreSizeLimit ? "（手动模式不入自动队列）" : "，已入补发队列")}: {type} {name}（mediaId={mediaId} 已上传，勿重传）");
         return false;
+    }
+
+    private sealed record FilesUploadResult(bool Ok, string? PendingJson);
+
+    /// <summary>多文件组上传：逐文件流式算 SHA-256 并流式上传媒体（带指数退避重试），任一文件缺失/不可读/上传失败则整组失败。
+    /// 已拿到 mediaId 的项随待传 JSON 的 retryItems 持久化，重试时按路径复用、避免重复上传大文件。
+    /// PendingJson 非空表示失败且应入待传队列（手动强制同步时为 null，不自动入队）。</summary>
+    private async Task<FilesUploadResult> UploadAndSendFilesAsync(Entry entry, bool ignoreSizeLimit,
+        IReadOnlyDictionary<string, SyncFileItem>? uploadedFiles)
+    {
+        var paths = ClipboardStore.ParseFilePaths(entry);
+        if (paths.Length == 0)
+        {
+            Log.Error($"同步多文件组为空，放弃补传: entryId={entry.Id}");
+            return new FilesUploadResult(true, null); // 无文件可传：出队防堵队列
+        }
+        var items = new List<SyncFileItem>(paths.Length); // 按组内路径顺序
+        var progress = new Dictionary<string, SyncFileItem>(StringComparer.OrdinalIgnoreCase);
+        long totalSize = 0;
+        string? failedPath = null;
+        for (var i = 0; i < paths.Length; i++)
+        {
+            var path = paths[i];
+            var name = Path.GetFileName(path);
+            // 续传：该文件上次已上传成功并拿到 mediaId，直接复用（不重复上传）
+            if (uploadedFiles is not null && uploadedFiles.TryGetValue(path, out var done)
+                && done.MediaId > 0 && !string.IsNullOrEmpty(done.Hash))
+            {
+                items.Add(done);
+                progress[path] = done;
+                totalSize += done.Size;
+                continue;
+            }
+            long fileSize;
+            string? itemHash;
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    throw new FileNotFoundException("文件不存在", path);
+                fileSize = new FileInfo(path).Length;
+                itemHash = ComputeFileHashLower(path);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"同步多文件组读取失败(第 {i + 1}/{paths.Length} 个): {path} {ex.GetType().Name}: {ex.Message}");
+                failedPath = path;
+                break;
+            }
+            if (itemHash is null)
+            {
+                Log.Error($"同步多文件组哈希计算失败(第 {i + 1}/{paths.Length} 个): {path}（文件被占用或不可读）");
+                failedPath = path;
+                break;
+            }
+            long? mediaId = null;
+            for (var attempt = 0; attempt < 5 && mediaId is null; attempt++)
+            {
+                if (attempt > 0)
+                    await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
+                mediaId = await _client!.UploadMediaFileAsync(path, fileSize);
+                if (mediaId is null)
+                    Log.Error($"同步多文件组上传媒体失败(第 {attempt + 1} 次): {name} {fileSize} 字节 ({i + 1}/{paths.Length})");
+            }
+            if (mediaId is null)
+            {
+                failedPath = path;
+                break;
+            }
+            var item = new SyncFileItem(mediaId.Value, name, fileSize, itemHash);
+            items.Add(item);
+            progress[path] = item;
+            totalSize += fileSize;
+        }
+        if (failedPath is not null)
+        {
+            var pending = ignoreSizeLimit ? null : ClipFilesJson(entry, progress, totalSize);
+            Log.Error($"同步多文件组最终失败（已上传 {progress.Count}/{paths.Length} 个，失败项: {failedPath}）{(ignoreSizeLimit ? "（手动模式不入自动队列）" : "，已入补发队列")}");
+            return new FilesUploadResult(false, pending);
+        }
+        // 组哈希：优先入库记录 entry.Hash 小写；缺失时按 §3.2 由各文件哈希重算
+        var groupHash = !string.IsNullOrEmpty(entry.Hash)
+            ? entry.Hash.ToLowerInvariant()
+            : ComputeGroupHash(items.Select(x => x.Hash));
+        if (string.IsNullOrEmpty(groupHash))
+        {
+            var pending = ignoreSizeLimit ? null : ClipFilesJson(entry, progress, totalSize);
+            Log.Error($"同步多文件组哈希为空，无法发送: entryId={entry.Id}");
+            return new FilesUploadResult(false, pending);
+        }
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            if (await _client!.SendClipFilesAsync(groupHash, totalSize, items))
+            {
+                Log.Info($"同步多文件组成功: {EntryDisplayName(entry)} {paths.Length} 个文件 {totalSize} 字节, groupHash={groupHash}");
+                return new FilesUploadResult(true, null);
+            }
+            Log.Error($"同步 clip_files 消息发送失败(第 {attempt + 1} 次): {EntryDisplayName(entry)}（媒体已全部上传，勿重传）");
+            if (attempt < 4)
+                await Task.Delay(TimeSpan.FromSeconds(1 << attempt));
+        }
+        var retryJson = ignoreSizeLimit ? null : ClipFilesJson(entry, progress, totalSize);
+        Log.Error($"同步 clip_files 消息最终失败{(ignoreSizeLimit ? "（手动模式不入自动队列）" : "，已入补发队列")}: {EntryDisplayName(entry)}（{progress.Count} 个媒体已上传，重试将复用 mediaId）");
+        return new FilesUploadResult(false, retryJson);
+    }
+
+    /// <summary>单文件流式 SHA-256，返回小写 64 位 hex；不可读返回 null。</summary>
+    private static string? ComputeFileHashLower(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>§3.2 组哈希：各文件哈希（小写 hex）按字典序升序不去重 → \n 拼接 → SHA256("files\0" + joined) 小写 hex。</summary>
+    private static string? ComputeGroupHash(IEnumerable<string?> itemHashes)
+    {
+        var sorted = itemHashes.Where(h => !string.IsNullOrEmpty(h)).Select(h => h!.ToLowerInvariant()).ToArray();
+        if (sorted.Length == 0)
+            return null;
+        Array.Sort(sorted, StringComparer.Ordinal);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("files\0" + string.Join("\n", sorted)))).ToLowerInvariant();
+    }
+
+    /// <summary>多文件组待补传 JSON：type=clip_files（供 IsClipJson 归入内容队列）、entryId 供重读条目；
+    /// retryItems 持久化已上传项 { path, mediaId, name, size, hash }（字段严格小写）避免重复上传大文件。</summary>
+    private static string ClipFilesJson(Entry entry, IReadOnlyDictionary<string, SyncFileItem> uploaded, long totalSize)
+    {
+        var uploadedItems = uploaded.Select(kv => new
+        {
+            path = kv.Key,
+            mediaId = kv.Value.MediaId,
+            name = kv.Value.Name,
+            size = kv.Value.Size,
+            hash = kv.Value.Hash,
+        }).ToArray();
+        return JsonSerializer.Serialize(new
+        {
+            type = "clip_files",
+            entryId = entry.Id,
+            payload = new
+            {
+                groupHash = string.IsNullOrEmpty(entry.Hash) ? "" : entry.Hash.ToLowerInvariant(),
+                totalSize,
+                items = uploaded.Select(kv => new
+                {
+                    mediaId = kv.Value.MediaId,
+                    name = kv.Value.Name,
+                    size = kv.Value.Size,
+                    hash = kv.Value.Hash,
+                }).ToArray(),
+            },
+            retryItems = uploadedItems,
+        });
     }
 
     private async void OnRemoteMessage(SyncMessage m)
@@ -696,8 +896,20 @@ public sealed class SyncService : IDisposable
                 {
                     if (!_running || _client is null)
                         return; // 未启动，保留队列等下次连接
-                    var sent = await FlushOneAsync(json);
-                    if (!sent)
+                    var result = await FlushOneAsync(json);
+                    if (result.ReplaceWith is not null)
+                    {
+                        // 多文件组部分上传失败：用带最新 retryItems 的 JSON 替换队首（旧项出队、新项入队尾），
+                        // 本轮停止等待下次触发，既保留已上传进度又不紧循环重试。
+                        if (queue.TryDequeue(out _))
+                        {
+                            queue.Enqueue(result.ReplaceWith);
+                            SavePending();
+                            Log.Info("补发队列已更新多文件组上传进度，等待下次重试");
+                        }
+                        return;
+                    }
+                    if (!result.Remove)
                         return; // 本次失败：等待下次触发再试（不反复空转）
                     if (queue.TryDequeue(out _))
                     {
@@ -715,23 +927,38 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    /// <summary>判定一条待发 JSON 是否为内容条目（clip_text/clip_image/clip_file）。</summary>
+    /// <summary>单条待发项的处理结果：Remove=可出队；ReplaceWith 非空=出队当前项并用其替换入队（带最新上传进度）。</summary>
+    private sealed record FlushResult(bool Remove, string? ReplaceWith = null);
+
+    /// <summary>判定一条待发 JSON 是否为内容条目（clip_text/clip_image/clip_file/clip_files）。</summary>
     private static bool IsClipJson(string json)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
             var t = doc.RootElement.TryGetProperty("type", out var te) ? te.GetString() : null;
-            return t is "clip_text" or "clip_image" or "clip_file";
+            return t is "clip_text" or "clip_image" or "clip_file" or "clip_files";
         }
         catch (JsonException) { return false; }
     }
 
-    /// <summary>发送一条待发项：clip 内容条目按 entryId 从库里读最新内容重发（文本直发；图片/文件按需补传媒体），
-    /// 标记消息原样直发。条目已被删则视为无需补发（返回 true 出队）。</summary>
-    private async Task<bool> FlushOneAsync(string json)
+    /// <summary>读取整数（兼容 JSON number 与字符串形式）。</summary>
+    private static long ParseInt64(JsonElement v)
+    {
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n))
+            return n;
+        if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out var s))
+            return s;
+        return 0;
+    }
+
+    /// <summary>发送一条待发项：clip 内容条目按 entryId 从库里读最新内容重发（文本直发；图片/文件/多文件组按需补传媒体），
+    /// 标记消息原样直发。条目已被删则视为无需补发（Remove=true 出队）。多文件组失败时用 ReplaceWith
+    /// 返回带最新 retryItems 的待传 JSON，下次重试复用已上传 mediaId。</summary>
+    private async Task<FlushResult> FlushOneAsync(string json)
     {
         long? entryId = null; long? mediaId = null; bool isClip = false; string? clipType = null;
+        Dictionary<string, SyncFileItem>? retryFiles = null;
         try
         {
             using var doc = JsonDocument.Parse(json);
@@ -739,16 +966,49 @@ public sealed class SyncService : IDisposable
             if (root.TryGetProperty("entryId", out var eid)) entryId = eid.GetInt64();
             if (root.TryGetProperty("retryMediaId", out var rid)) mediaId = rid.GetInt64();
             clipType = root.GetProperty("type").GetString();
-            isClip = clipType is "clip_text" or "clip_image" or "clip_file";
+            isClip = clipType is "clip_text" or "clip_image" or "clip_file" or "clip_files";
+            // 多文件组已上传项（字段小写 path/mediaId/name/size/hash），按路径索引供续传复用
+            if (root.TryGetProperty("retryItems", out var ri) && ri.ValueKind == JsonValueKind.Array)
+            {
+                retryFiles = new Dictionary<string, SyncFileItem>(StringComparer.OrdinalIgnoreCase);
+                foreach (var it in ri.EnumerateArray())
+                {
+                    if (it.ValueKind != JsonValueKind.Object) continue;
+                    var path = it.TryGetProperty("path", out var pv) ? pv.GetString() : null;
+                    if (string.IsNullOrEmpty(path)) continue;
+                    var mid = it.TryGetProperty("mediaId", out var mv) ? ParseInt64(mv) : 0;
+                    if (mid <= 0) continue;
+                    var nm = it.TryGetProperty("name", out var nv) ? nv.GetString() : null;
+                    var sz = it.TryGetProperty("size", out var sv) ? ParseInt64(sv) : 0;
+                    var ih = it.TryGetProperty("hash", out var hv) ? hv.GetString() : null;
+                    retryFiles[path] = new SyncFileItem(mid, string.IsNullOrEmpty(nm) ? Path.GetFileName(path) : nm, sz, ih);
+                }
+            }
         }
         catch (JsonException) { }
         if (isClip && entryId is not null)
         {
             var entry = _store.GetById(entryId.Value);
             if (entry is null)
-                return true; // 条目已被删：出队
+                return new FlushResult(true); // 条目已被删：出队
             if (entry.Type == "text")
-                return await _client!.SendClipAsync(entry.Content);
+                return new FlushResult(await _client!.SendClipAsync(entry.Content));
+            if (entry.Type == "files")
+            {
+                if (GetEntryByteSize(entry) > AutoSyncMaxBytes)
+                {
+                    _store.UpdateSyncState(entry.Id, SyncStateOversize);
+                    NotifyHistoryChanged();
+                    Log.Info($"历史待补传多文件组 >25MiB，标记仅本地并出队: entryId={entry.Id}");
+                    return new FlushResult(true);
+                }
+                var res = await UploadAndSendFilesAsync(entry, ignoreSizeLimit: false, uploadedFiles: retryFiles);
+                if (res.Ok)
+                    return new FlushResult(true);
+                return string.IsNullOrEmpty(res.PendingJson)
+                    ? new FlushResult(false) // 无更新进度：保留队首等下次触发
+                    : new FlushResult(true, res.PendingJson); // 替换队首为带最新 retryItems 的 JSON
+            }
             if (entry.Type is "image" or "file")
             {
                 if (GetEntryByteSize(entry) > AutoSyncMaxBytes)
@@ -756,13 +1016,13 @@ public sealed class SyncService : IDisposable
                     _store.UpdateSyncState(entry.Id, SyncStateOversize);
                     NotifyHistoryChanged();
                     Log.Info($"历史待补传条目 >25MiB，标记仅本地并出队: entryId={entry.Id}");
-                    return true;
+                    return new FlushResult(true);
                 }
-                return await UploadAndSendAsync(entry, knownMediaId: mediaId, ignoreSizeLimit: false);
+                return new FlushResult(await UploadAndSendAsync(entry, knownMediaId: mediaId, ignoreSizeLimit: false));
             }
-            return true; // 类型已变（如 file→image 自愈改判不影响，仍走上面分支；兜底出队）
+            return new FlushResult(true); // 类型已变（如 file→image 自愈改判不影响，仍走上面分支；兜底出队）
         }
-        return await _client!.SendRawAsync(json);
+        return new FlushResult(await _client!.SendRawAsync(json));
     }
 
     /// <summary>载入持久化的待补发队列（启动时调用一次；Enqueue 前队列为空则跳过）。</summary>
@@ -813,7 +1073,7 @@ public sealed class SyncService : IDisposable
     {
         if (!string.IsNullOrEmpty(entry.Hash))
         {
-            if (entry.Type == "text")
+            if (entry.Type == "text" || entry.Type == "files")
                 return entry.Hash.ToLowerInvariant();
             if (entry.Type is "file" or "image")
             {
@@ -825,6 +1085,22 @@ public sealed class SyncService : IDisposable
         // 回退：按当前内容计算（text 用内容；file/image 读文件字节）
         if (entry.Type == "text")
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("text\0" + entry.Content))).ToLowerInvariant();
+        if (entry.Type == "files")
+        {
+            // §3.2 组哈希回退：逐文件流式 SHA-256 取小写 hex → 字典序升序 → \n 拼接 → SHA256("files\0" + joined)
+            var paths = ClipboardStore.ParseFilePaths(entry);
+            if (paths.Length == 0)
+                return null;
+            var itemHashes = new List<string>(paths.Length);
+            foreach (var path in paths)
+            {
+                var h = ComputeFileHashLower(path);
+                if (h is null)
+                    return null; // 任意文件不可读：不降级路径哈希
+                itemHashes.Add(h);
+            }
+            return ComputeGroupHash(itemHashes);
+        }
         if (entry.Type == "image")
         {
             var full = _store.GetById(entry.Id); // 列表条目不含原图，需取完整条目（旧数据 BLOB/文件兜底）
@@ -897,8 +1173,73 @@ public sealed class SyncService : IDisposable
                 // 收到的是 clip_file 但扩展名是图片：按图片入库并生成缩略图，否则显示在"文件"分类、无预览。
                 // 2026-08-21 实测：手机发 Image_xxx.jpg 作为 clip_file，Windows 误存 file 条目。
                 return await ApplyRemoteMedia(m, IsImageName(m.Name) ? "image" : "file");
+            case "clip_files" when m.Items is { Count: > 0 }:
+                return await ApplyRemoteFiles(m);
         }
         return true;
+    }
+
+    /// <summary>应用多文件组消息（clip_files）：逐项下载媒体并落盘到 data/files；任一失败清理本次已落盘副本并返回 false
+    /// （不推进 lastSeq，由后续 signal/轮询重试）；全部成功后按路径数组 JSON 入库，去重未新增时清理本次副本。</summary>
+    private async Task<bool> ApplyRemoteFiles(SyncMessage m)
+    {
+        if (_client is null || m.Items is not { Count: > 0 })
+            return false;
+        var writtenPaths = new List<string>(m.Items.Count);
+        long totalSize = 0;
+        foreach (var item in m.Items)
+        {
+            var bytes = await _client.DownloadMediaAsync(item.MediaId, item.Size);
+            if (bytes is null)
+            {
+                Log.Error($"同步多文件组下载失败: mediaId={item.MediaId} name={item.Name} size={item.Size}，清理本次已落盘 {writtenPaths.Count} 个文件");
+                CleanupFiles(writtenPaths);
+                return false;
+            }
+            var safeName = SanitizeName(string.IsNullOrWhiteSpace(item.Name) ? "file.bin" : item.Name);
+            if (string.IsNullOrWhiteSpace(safeName) || safeName is "." or "..")
+                safeName = "file.bin";
+            // 逐项按实际已落盘文件取唯一名（同名项自动得到 (1)/(2) 后缀，与既有下载命名一致）
+            var localPath = UniqueFileName(_filesDir, safeName);
+            try
+            {
+                File.WriteAllBytes(localPath, bytes);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"同步多文件组落盘失败: {localPath} {ex.GetType().Name}: {ex.Message}，清理本次已落盘 {writtenPaths.Count} 个文件");
+                try { if (File.Exists(localPath)) File.Delete(localPath); } catch (Exception) { }
+                CleanupFiles(writtenPaths);
+                return false;
+            }
+            writtenPaths.Add(localPath);
+            totalSize += bytes.Length;
+        }
+        var entry = new Entry
+        {
+            Type = "files",
+            Content = JsonSerializer.Serialize(writtenPaths.ToArray(), FilePathJsonOptions),
+            Source = m.OriginDeviceId == _settings.SyncDeviceId ? "local" : "phone",
+            FileSize = totalSize,
+            CreatedAt = m.Ts > 0 ? m.Ts / 1000 : DateTimeOffset.UtcNow.ToUnixTimeSeconds(), // 服务器 ts 为毫秒，本地库用秒
+        };
+        if (!_store.AddRemote(entry))
+        {
+            CleanupFiles(writtenPaths); // 去重未新增（或入库失败）：清理本次下载副本
+            Log.Info($"同步多文件组去重/未新增，已清理本次副本: {writtenPaths.Count} 个文件, groupHash={m.GroupHash}");
+        }
+        _mediaFailSeqs.TryRemove(m.Seq, out _); // 成功入库：清除失败计数
+        return true;
+    }
+
+    /// <summary>清理本次同步落盘的文件副本（仅用于刚写入 data/files 的新建副本，失败忽略）。</summary>
+    private static void CleanupFiles(IEnumerable<string> paths)
+    {
+        foreach (var p in paths)
+        {
+            try { if (File.Exists(p)) File.Delete(p); }
+            catch (Exception) { }
+        }
     }
 
     private async Task<bool> ApplyRemoteMedia(SyncMessage m, string type)

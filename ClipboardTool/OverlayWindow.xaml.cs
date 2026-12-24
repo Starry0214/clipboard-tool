@@ -10,6 +10,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
 using Microsoft.Win32;
+using FolderBrowserDialog = System.Windows.Forms.FolderBrowserDialog;
 using Point = System.Windows.Point;
 
 namespace ClipboardTool;
@@ -344,6 +345,25 @@ public partial class OverlayWindow : Window
     /// <summary>用系统默认程序打开文件（数据目录内副本先复制到临时目录，防 WPS 等默认程序重存改写）。</summary>
     private static void OpenFile(string path, long entryId = 0) => FileOpener.Open(path, entryId);
 
+    /// <summary>多文件组预览：同主窗口双击，打开组内第一个文件；空组或首文件缺失时给出简洁提示。</summary>
+    private static void OpenFileGroup(Entry entry)
+    {
+        var paths = ClipboardStore.ParseFilePaths(entry);
+        if (paths.Length == 0)
+        {
+            MessageBox.Show("文件组为空，无法打开。", "剪贴板助手", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var first = paths[0];
+        if (string.IsNullOrWhiteSpace(first) || !File.Exists(first))
+        {
+            MessageBox.Show("组内首个文件已不存在或不是常规文件，无法打开。", "剪贴板助手",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        OpenFile(first, entry.Id);
+    }
+
     private void EnsureSyncSubscribed()
     {
         var current = (Application.Current as App)?.SyncService;
@@ -457,7 +477,7 @@ public partial class OverlayWindow : Window
             if (cm.Items.Count > 0 && cm.Items[0] is MenuItem pin)
                 pin.Header = entry.Pinned ? "取消置顶" : "置顶";
             var sync = (Application.Current as App)?.SyncService;
-            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image";
+            var canShowSync = sync?.LoggedIn == true && entry.Type is "file" or "image" or "files";
             foreach (var item in cm.Items)
             {
                 if (item is MenuItem mi && mi.Tag as string == "sync")
@@ -530,6 +550,9 @@ public partial class OverlayWindow : Window
             case "text":
                 (_textPreview ??= new TextPreviewWindow()).ShowText(entry);
                 break;
+            case "files":
+                OpenFileGroup(entry);
+                break;
             default:
                 OpenFile(entry.Content, entry.Id);
                 break;
@@ -574,13 +597,18 @@ public partial class OverlayWindow : Window
             ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
     }
 
-    /// <summary>另存为：文本写入 .txt、图片/文件复制原文件到指定位置（图片默认扩展名按真实格式）。</summary>
+    /// <summary>另存为：文本写入 .txt、图片/文件复制原文件到指定位置，多文件组逐个复制到所选目录（图片默认扩展名按真实格式）。</summary>
     private void OnSaveAs(object sender, RoutedEventArgs e)
     {
         if (ContextEntry(sender) is not Entry entry)
             return;
         _keepOpenAfterMenu = true; // 非粘贴操作不关闭列表
         var full = _store.GetById(entry.Id) ?? entry;
+        if (full.Type == "files")
+        {
+            SaveFileGroup(full);
+            return;
+        }
         var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         string fileName, filter;
         if (full.Type == "text")
@@ -633,6 +661,123 @@ public partial class OverlayWindow : Window
             MessageBox.Show(this, $"另存为失败：{ex.Message}", "剪贴板助手",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    /// <summary>多文件组另存为：选择目标目录，将仍存在的文件逐个复制（重名追加 (1)），结束后汇总缺失/失败项。</summary>
+    private void SaveFileGroup(Entry entry)
+    {
+        var paths = ClipboardStore.ParseFilePaths(entry);
+        if (paths.Length == 0)
+        {
+            MessageBox.Show(this, "文件组为空，无法另存为。", "剪贴板助手",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "选择多个文件的另存目录",
+            ShowNewFolderButton = true,
+        };
+        var owner = new WindowHandleOwner(new WindowInteropHelper(this).EnsureHandle());
+        if (dlg.ShowDialog(owner) != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dlg.SelectedPath))
+            return;
+
+        var destDir = dlg.SelectedPath;
+        var missing = new List<string>();
+        var failed = new List<string>();
+        var copied = 0;
+        foreach (var source in paths)
+        {
+            if (string.IsNullOrWhiteSpace(source) || !File.Exists(source))
+            {
+                missing.Add(DisplayFileName(source));
+                continue;
+            }
+            try
+            {
+                CopyFileWithUniqueName(source, destDir);
+                copied++;
+            }
+            catch (Exception ex)
+            {
+                failed.Add($"{DisplayFileName(source)}（{ex.Message}）");
+            }
+        }
+
+        if (missing.Count == 0 && failed.Count == 0)
+            return;
+
+        var lines = new List<string>();
+        if (copied > 0)
+            lines.Add($"已另存 {copied} 个文件。");
+        if (missing.Count > 0)
+            lines.Add($"以下 {missing.Count} 个文件已不存在，未另存：\n{SummarizeNames(missing)}");
+        if (failed.Count > 0)
+            lines.Add($"以下 {failed.Count} 个文件复制失败：\n{SummarizeNames(failed)}");
+
+        MessageBox.Show(this, string.Join("\n\n", lines), "剪贴板助手",
+            MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    /// <summary>复制到目标目录且不覆盖已有文件：重名依次尝试 name (1).ext、name (2).ext…。</summary>
+    private static void CopyFileWithUniqueName(string source, string destDir)
+    {
+        var fileName = Path.GetFileName(source);
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        if (string.IsNullOrEmpty(stem))
+        {
+            stem = fileName;
+            ext = "";
+        }
+        for (var n = 0; ; n++)
+        {
+            var destName = n == 0 ? fileName : $"{stem} ({n}){ext}";
+            var dest = Path.Combine(destDir, destName);
+            if (File.Exists(dest) || Directory.Exists(dest))
+                continue;
+            try
+            {
+                File.Copy(source, dest, overwrite: false);
+                return;
+            }
+            catch (IOException) when (File.Exists(dest) || Directory.Exists(dest))
+            {
+                // 目标在校验后被占用/创建：尝试下一个编号
+            }
+        }
+    }
+
+    private static string DisplayFileName(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return "(空路径)";
+        try
+        {
+            var name = Path.GetFileName(path);
+            return string.IsNullOrEmpty(name) ? path : name;
+        }
+        catch (Exception)
+        {
+            return path;
+        }
+    }
+
+    private static string SummarizeNames(List<string> names, int maxShown = 8)
+    {
+        var shown = new List<string>();
+        for (var i = 0; i < names.Count && i < maxShown; i++)
+            shown.Add(names[i]);
+        if (names.Count > maxShown)
+            shown.Add($"…等共 {names.Count} 个");
+        return string.Join("\n", shown);
+    }
+
+    // WinForms 对话框需要 IWin32Window 宿主句柄，避免置顶的悬浮窗盖住选择的目录对话框。
+    private sealed class WindowHandleOwner(IntPtr handle) : System.Windows.Forms.IWin32Window
+    {
+        public IntPtr Handle { get; } = handle;
     }
 
     /// <summary>按文件头识别真实图片格式扩展名（.png/.jpg/.gif/.bmp/.webp），识别失败回退 .png。</summary>

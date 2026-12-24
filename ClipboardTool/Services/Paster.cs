@@ -30,7 +30,9 @@ public static class Paster
                 NativeMethods.SetForegroundWindow(target);
                 Thread.Sleep(20);
                 if (plainTextOnly)
-                    Retry(() => SetClipboardText(entry.Content)); // 强制纯文本：文本=内容、文件=路径、图片=尺寸
+                    Retry(() => SetClipboardText(entry.Type == "files"
+                        ? string.Join(Environment.NewLine, ClipboardStore.ParseFilePaths(entry)) // 多文件组=每行一个路径（非原始 JSON）
+                        : entry.Content)); // 强制纯文本：文本=内容、文件=路径、图片=尺寸
                 else
                     WriteClipboardWin32(entry);
                 Thread.Sleep(25);
@@ -55,7 +57,9 @@ public static class Paster
         if (entry.Type == "image" && entry.Image is not null)
             SetClipboardImage(entry.Image);
         else if (entry.Type == "file")
-            SetClipboardFiles(entry.Content);
+            SetClipboardFiles(new[] { entry.Content });
+        else if (entry.Type == "files")
+            SetClipboardFiles(ClipboardStore.ParseFilePaths(entry));
         else
             SetClipboardText(entry.Content);
     });
@@ -99,15 +103,22 @@ public static class Paster
         }
     }
 
-    private static void SetClipboardFiles(string path)
+    private static void SetClipboardFiles(string[] paths)
     {
-        // DROPFILES 结构（20 字节头）+ UTF-16 路径序列（双 null 结尾）
-        var pathBytes = Encoding.Unicode.GetBytes(path + "\0\0");
+        var valid = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
+        if (valid.Length == 0)
+            throw new InvalidOperationException("文件路径为空，无法写入剪贴板");
+        // DROPFILES 结构（20 字节头）+ UTF-16 路径序列：路径间以 NUL 分隔、整体以双 NUL 结尾（CF_HDROP 多路径）
+        var payload = string.Join("\0", valid) + "\0\0";
+        var pathBytes = Encoding.Unicode.GetBytes(payload);
         var size = 20 + pathBytes.Length;
         var h = Marshal.AllocHGlobal(size);
         try
         {
             Marshal.WriteInt32(h, 0, 20); // pFiles 偏移
+            Marshal.WriteInt32(h, 4, 0);  // pt.x
+            Marshal.WriteInt32(h, 8, 0);  // pt.y
+            Marshal.WriteInt32(h, 12, 0); // fNC = FALSE
             Marshal.WriteInt32(h, 16, 1); // fWide = TRUE
             Marshal.Copy(pathBytes, 0, h + 20, pathBytes.Length);
 

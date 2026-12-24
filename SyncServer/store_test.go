@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -279,6 +280,46 @@ func TestInsertMessageHash(t *testing.T) {
 	}
 	if delHash != "abc123" {
 		t.Fatalf("delete hash = %q, want abc123", delHash)
+	}
+}
+
+func TestInsertMessageClipFilesHash(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+
+	// clip_files：payload.groupHash 原样写入 messages.hash
+	groupHash := strings.Repeat("a", 64)
+	payload := []byte(`{"groupHash":"` + groupHash + `","totalSize":123,"items":[{"mediaId":1,"name":"a.pdf","size":100,"hash":"h1"},{"mediaId":2,"name":"b.pdf","size":23,"hash":"h2"}]}`)
+	id, err := s.InsertMessage(uid, did, "clip_files", payload)
+	if err != nil || id == 0 {
+		t.Fatalf("InsertMessage(clip_files) = %d, %v", id, err)
+	}
+	var got sql.NullString
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE id = ?`, id).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Valid || got.String != groupHash {
+		t.Fatalf("clip_files hash = %+v, want %q", got, groupHash)
+	}
+
+	// groupHash 为空 / 缺字段 / 非法 JSON：hash 保持 NULL（不伪造哈希）
+	for _, tc := range []struct{ name, payload string }{
+		{"empty", `{"groupHash":"","items":[{"mediaId":1}]}`},
+		{"missing", `{"items":[{"mediaId":1}]}`},
+		{"malformed", `{bad`},
+	} {
+		mid, err := s.InsertMessage(uid, did, "clip_files", []byte(tc.payload))
+		if err != nil || mid == 0 {
+			t.Fatalf("%s: InsertMessage = %d, %v", tc.name, mid, err)
+		}
+		var h sql.NullString
+		if err := s.db.QueryRow(`SELECT hash FROM messages WHERE id = ?`, mid).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Valid {
+			t.Fatalf("%s: hash = %q, want NULL", tc.name, h.String)
+		}
 	}
 }
 

@@ -4,7 +4,7 @@ namespace ClipboardTool;
 public sealed record Entry
 {
     public long Id { get; set; }
-    public string Type { get; set; } = "text"; // text | image | file
+    public string Type { get; set; } = "text"; // text | image | file | files（多文件组：Content 为 JSON 路径数组）
     public string Content { get; set; } = "";
     /// <summary>列表显示用文本（text 条目截断，防超长文本拖垮 WPF 布局）；完整内容始终在 Content。</summary>
     public string DisplayContent { get; set; } = "";

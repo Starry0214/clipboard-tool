@@ -257,6 +257,14 @@ func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payl
 				hash = h
 			}
 		}
+	case "clip_files":
+		// 多文件组：整组哈希由 payload.groupHash 携带，直接写入 messages.hash 供 delete/pin/clear 匹配。
+		var p struct {
+			GroupHash string `json:"groupHash"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.GroupHash != "" {
+			hash = p.GroupHash
+		}
 	case "delete", "pin":
 		var p struct {
 			Hash string `json:"hash"`
@@ -366,7 +374,7 @@ func (s *Store) AllUserIDs() ([]int64, error) {
 // 所有 SQL 均带 user_id，严格用户隔离；置顶内容（pins.pinned=1）永不清理。
 func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	// 1) 被 delete 记录标记的内容消息（delete 记录的 hash 存于 messages.hash 列）
-	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file','clip_files')
 		AND hash IN (SELECT hash FROM messages WHERE user_id = ? AND type = 'delete')`, userID, userID)
 	if err != nil {
 		return 0, err
@@ -374,7 +382,7 @@ func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	n, _ := res.RowsAffected()
 
 	// 2) 最近一次 clear 时间点之前的非置顶内容消息
-	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file','clip_files')
 		AND ts <= (SELECT COALESCE(MAX(ts), 0) FROM messages WHERE user_id = ? AND type = 'clear')
 		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, userID, userID)
 	if err != nil {
@@ -392,10 +400,19 @@ func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
 	k, _ := res.RowsAffected()
 	n += k
 
-	// 4) 无引用且超期的 media（被现存 clip_image/clip_file 消息引用的保留；内容消息已删则引用消失）
-	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ? AND id NOT IN (
-		SELECT DISTINCT CAST(json_extract(payload, '$.mediaId') AS INTEGER)
-		FROM messages WHERE user_id = ? AND type IN ('clip_image', 'clip_file'))`, userID, olderThan, userID)
+	// 4) 无引用且超期的 media（被现存 clip_image/clip_file/clip_files 消息引用的保留；内容消息已删则引用消失）
+	// clip_files 的 mediaId 位于 payload.items[].mediaId，用 json_each 展开纳入引用集合，防止整组 media 被误删。
+	// 用 NOT EXISTS 相关子查询而非 NOT IN：子查询结果为 NULL 时 NOT IN 会让整条 DELETE 失效。
+	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ?
+		AND NOT EXISTS (
+			SELECT 1 FROM messages m WHERE m.user_id = media.user_id
+				AND m.type IN ('clip_image', 'clip_file')
+				AND json_valid(m.payload)
+				AND CAST(json_extract(m.payload, '$.mediaId') AS INTEGER) = media.id)
+		AND NOT EXISTS (
+			SELECT 1 FROM messages m, json_each(CASE WHEN m.type = 'clip_files' AND json_valid(m.payload) THEN m.payload ELSE '{}' END, '$.items') j
+			WHERE m.user_id = media.user_id AND m.type = 'clip_files'
+				AND CAST(json_extract(j.value, '$.mediaId') AS INTEGER) = media.id)`, userID, olderThan)
 	if err != nil {
 		return 0, err
 	}
