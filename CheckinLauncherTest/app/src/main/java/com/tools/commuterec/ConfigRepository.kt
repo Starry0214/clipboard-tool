@@ -21,6 +21,8 @@ class ConfigRepository(context: Context) {
         private const val KEY_WORKDAYS = "workdays"   // 如 "1,2,3,4,5"（1=周一..7=周日）
         private const val KEY_SLOT_DONE = "slot_done"                   // JSON: {slotId: "YYYY-MM-DD"} 每时段成功判定日
         private const val KEY_BUSINESS_MODE = "business_mode"           // 商务模式：不判地点，时段内定位成功即触发
+        private const val KEY_REAL_LOCATION = "real_location"           // 定位跟随：true=用手机自身定位，false=按生效地点
+        private const val KEY_ADDR_FIX_V1 = "addr_fix_v1"               // 一次性数据修复标记（地址文案补齐，2026-09-20）
         private const val DEFAULT_WORKDAYS = "1,2,3,4,5"
 
         fun minutesOf(hour: Int, minute: Int): Int = hour * 60 + minute
@@ -134,6 +136,54 @@ class ConfigRepository(context: Context) {
 
     fun setBusinessMode(on: Boolean) {
         prefs.edit().putBoolean(KEY_BUSINESS_MODE, on).apply()
+    }
+
+    // ---------- 定位跟随（真实定位 / 生效地点） ----------
+
+    /**
+     * true = 使用手机自身定位（不改写），false = 按生效地点定位。
+     * 由 FenceProvider 的 real 列暴露给 OA 定位模块，模块每 3 秒读一次。
+     */
+    fun isRealLocation(): Boolean = prefs.getBoolean(KEY_REAL_LOCATION, false)
+
+    fun setRealLocation(on: Boolean) {
+        prefs.edit().putBoolean(KEY_REAL_LOCATION, on).apply()
+    }
+
+    // ---------- 一次性数据修复：地址文案补齐（2026-09-20） ----------
+
+    /**
+     * 老地点地址文案有 4 条解析不出完整省/市/区（地址为空或只写了区/地点名），
+     * 会让上报的 area1/area2/area3 为空——这是唯一"不像真机"的形状。
+     *
+     * 值来源（不是我编的）：
+     *   - 长沙交易中心一带：今天实机抓到的百度原文 `中国湖南省长沙市岳麓区银盆岭街道岳华路`；
+     *   - 省交易中心一带：OA 日志页 2026-05-06 真实考勤地点原文 `中国湖南省长沙市雨花区同升街道万家丽南路辅路`；
+     *   - 其余按各地址自身已有的区/街道，补「中国+省+市」。
+     * 只跑一次（KEY_ADDR_FIX_V1），其余地点按 [AddressUtil.normalize] 统一补前缀。
+     */
+    fun applyAddressFixOnce() {
+        if (prefs.getBoolean(KEY_ADDR_FIX_V1, false)) return
+        val fix = mapOf(
+            // 湖南省公共资源交易中心（雨花区万家丽南路）：取 OA 日志页真实考勤地点原文
+            "p1789055791973" to "中国湖南省长沙市雨花区同升街道万家丽南路辅路",
+            // 湖南省长沙市公共资源交易中心：取今日实机抓到的百度逆地理原文（同片区）
+            "p1789056102674" to "中国湖南省长沙市岳麓区银盆岭街道岳华路",
+            // 长沙市公共资源交易中心（生效中）：仅补「中国」前缀，保留用户写的门牌
+            "p1789091618813" to "中国湖南省长沙市岳麓区岳华路279",
+            // 湖南省公共资源交易中心（用户已写全 省市区）：仅补前缀
+            "p1789279355140" to "中国湖南省长沙市雨花区万家丽南路29号",
+            // 长沙市公共资源交易中心：补「湖南省长沙市」
+            "p1789312979083" to "中国湖南省长沙市岳麓区观沙岭街道杜鹃路139号",
+            // 长沙市公共资源交易中心：原地址写成了地点名 → 同场馆规范地址
+            "p1789433774317" to "中国湖南省长沙市岳麓区岳华路279"
+        )
+        val places = getPlaces().map { p ->
+            val handled = fix[p.id]
+            p.copy(address = handled ?: AddressUtil.normalize(p.address))
+        }
+        savePlaces(places)
+        prefs.edit().putBoolean(KEY_ADDR_FIX_V1, true).apply()
     }
 
     // ---------- 工作日（下） ----------

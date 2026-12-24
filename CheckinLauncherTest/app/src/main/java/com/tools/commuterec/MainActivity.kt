@@ -79,6 +79,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         config = ConfigRepository(this)
+        // 一次性数据修复：老地点地址文案补齐省/市/区（只跑一次，见 ConfigRepository）
+        config.applyAddressFixOnce()
         locationHelper = LocationHelper(this)
 
         resultCard = findViewById(R.id.resultCard)
@@ -209,6 +211,9 @@ class MainActivity : AppCompatActivity() {
         addSummaryRow("生效地点", if (business) "—（商务模式不判地点）" else (place?.name ?: "未设置"),
             if (!business && place != null) "${"%.5f".format(place.lat)}, ${"%.5f".format(place.lng)} · 半径${place.radiusMeters}m"
             else if (!business) "请先添加地点" else "")
+        val realLoc = config.isRealLocation()
+        addSummaryRow("定位", if (realLoc) "手机本机" else "记录点",
+            if (realLoc) "跟随手机当前位置" else "跟随生效地点")
         addSummaryRow("提醒时段", slots.joinToString("、") { it.label },
             slots.joinToString("、") { "${CheckRuleEvaluator.fmt(it.startMin)}-${CheckRuleEvaluator.fmt(it.endMin)}" })
         addSummaryRow("工作日", "周${workdayNames.joinToString("/")}", "")

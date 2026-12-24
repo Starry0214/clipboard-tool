@@ -11,6 +11,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -118,7 +119,8 @@ class AddPlaceActivity : AppCompatActivity() {
         val lat = editLat.text.toString().toDoubleOrNull()
         val lng = editLng.text.toString().toDoubleOrNull()
         val radius = editRadius.text.toString().toIntOrNull() ?: 500
-        val address = editAddr.text.toString().trim()
+        // 自动补「中国」前缀（与 Provider 读时规范化、迁移脚本口径一致）
+        val address = AddressUtil.normalize(editAddr.text.toString())
         if (lat == null || lng == null) {
             toast("请填写合法的经纬度")
             return
@@ -127,6 +129,22 @@ class AddPlaceActivity : AppCompatActivity() {
             toast("经纬度超出范围")
             return
         }
+        // 地址校验：缺省/市/区 → 上报的行政区会为空，提醒并要求确认
+        val miss = AddressUtil.missing(address)
+        if (address.isEmpty() || miss.isNotEmpty()) {
+            val detail = if (address.isEmpty()) "地址文案为空" else "缺少「${miss.joinToString("、")}」"
+            MaterialAlertDialogBuilder(this)
+                .setTitle("地址不完整")
+                .setMessage("$detail，OA 上报的省/市/区会为空。\n\n${AddressUtil.HINT}\n\n仍要保存吗？")
+                .setNegativeButton("返回修改") { _, _ -> }
+                .setPositiveButton("仍要保存") { _, _ -> doSave(name, lat, lng, radius, address) }
+                .show()
+            return
+        }
+        doSave(name, lat, lng, radius, address)
+    }
+
+    private fun doSave(name: String, lat: Double, lng: Double, radius: Int, address: String) {
         val id = "p" + System.currentTimeMillis()
         // coordType：由「获取当前位置」采集的为 wgs84（同步给 OA 时自动换算成 bd09）；
         // 手动填写/脚本传入的视为 bd09（通常从地图抄来）。

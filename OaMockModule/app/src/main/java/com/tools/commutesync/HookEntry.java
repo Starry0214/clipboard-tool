@@ -58,6 +58,43 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile boolean sDebug = false;
     private static volatile long debugCheckAt = 0L;
 
+    /**
+     * 真实定位直通（true = 完全不改写定位，OA 直接拿到手机自身定位）。
+     *
+     * 与「围栏」是两件事：围栏决定"伪造成哪里"，本开关决定"是否伪造"。
+     * 取数优先级（每 3 秒刷新一次，**无需重启 OA**）：
+     *   ① 文件 &lt;DEBUG_DIR&gt;/commute_real.txt 存在 → 直通（adb 兜底，优先级最高）
+     *   ② 配套 App 的 Provider `real` 列 = 1 → 直通（设置页开关）
+     *   ③ 两者都取不到（App 被 MIUI 冻结 / Provider 被拒）→ 保持上一次状态
+     *
+     * 只作用于定位类 hook；环境门禁、开发者模式门、deviceinfo.ip 冻结一律不放开
+     * （那些与定位真假无关，放开反而可能让 OA 拒启动或判为新设备）。
+     */
+    private static volatile boolean sReal = false;
+    /** 文件兜底是否已给出结论（存在时压过 Provider 的值）。 */
+    private static volatile boolean sRealFileSet = false;
+
+    /** 读直通文件兜底：文件存在即直通，删除后交回 Provider 决定。 */
+    private static void refreshRealFlagFile() {
+        try {
+            boolean has = new java.io.File(DEBUG_DIR, "commute_real.txt").exists();
+            sRealFileSet = has;
+            if (has) {
+                setReal(true);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 切换直通状态（仅在变化时记日志/流水，便于 adb 核对）。 */
+    private static void setReal(boolean v) {
+        if (sReal != v) {
+            sReal = v;
+            log("location passthrough -> " + v);
+            appendTrace("location passthrough -> " + v);
+        }
+    }
+
     private static void log(String s) {
         if (sDebug) {
             XposedBridge.log("[CommuteSync] " + s);
@@ -132,6 +169,16 @@ public class HookEntry implements IXposedHookLoadPackage {
             "/storage/emulated/0/Android/data/com.epoint.workplatform.epoint.oa/files/commute_coord.txt"
     };
 
+    /**
+     * 「上次围栏」持久化文件（模块自动维护，与坐标文件同格式）。
+     *
+     * 取数优先级：① Provider → ② 坐标文件 → ③ 本文件 → ④ 内置默认。
+     * 每次从 Provider / 坐标文件成功取到围栏时落盘一份；当通勤记录 App 被 MIUI
+     * 冻结（Provider 查询被拒）且无坐标文件时，回退到这里而不是内置默认——
+     * 否则用户不手动打开助手就会出现「定位掉回湖南省中心」的意外默认值。
+     */
+    private static final String LAST_FENCE_FILE = "commute_last_fence.txt";
+
     /** 打卡助手围栏 Provider（优先于坐标文件）。 */
     private static final String FENCE_URI = "content://com.tools.commuterec.sync/active";
 
@@ -186,6 +233,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile long driftAt = 0L;
     private static volatile long coordCheckAt = 0L;
     private static volatile long lastMtime = -1L;
+    private static volatile long lastFenceMtime = -1L;
     private static volatile boolean fenceErrLogged = false;
 
     /** 单次刷新最大位移：0.000054 度 ≈ 6m（5 秒一步 ≈ 1.2m/s，符合静止/慢走时的 GPS 抖动）。 */
@@ -198,11 +246,12 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (now - debugCheckAt > 3000L) {
             debugCheckAt = now;
             refreshDebugFlag();
+            refreshRealFlagFile();
         }
         if (now - coordCheckAt > 3000L) {
             coordCheckAt = now;
-            if (!syncFenceFromApp()) {
-                watchCoordFile();
+            if (!syncFenceFromApp() && !watchCoordFile()) {
+                watchLastFence();
             }
         }
         if (driftAt != 0L && now - driftAt < 5000L) {
@@ -278,6 +327,12 @@ public class HookEntry implements IXposedHookLoadPackage {
                 if (!c.moveToFirst()) {
                     return false;
                 }
+                // 「真实定位直通」标志：Provider 能应答就以它为准（含"关闭"）；
+                // 查不到该列（旧版助手）或被冻结 → 保持上一次状态。文件兜底优先。
+                int iReal = c.getColumnIndex("real");
+                if (iReal >= 0 && !sRealFileSet) {
+                    setReal(c.getInt(iReal) == 1);
+                }
                 int iLat = c.getColumnIndex("lat");
                 int iLng = c.getColumnIndex("lng");
                 int iName = c.getColumnIndex("name");
@@ -309,6 +364,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                 if (changed) {
                     log("fence from app -> " + lat + "," + lng + " | " + sAddr);
                 }
+                saveLastFence();
                 return true;
             } finally {
                 c.close();
@@ -347,8 +403,8 @@ public class HookEntry implements IXposedHookLoadPackage {
                 || s.contains("县") || s.contains("自治") || s.contains("路") || s.contains("街道");
     }
 
-    /** 文件 mtime 变化即重载（换围栏不用重启 OA）。 */
-    private static void watchCoordFile() {
+    /** 文件 mtime 变化即重载（换围栏不用重启 OA）。返回 true 表示有生效的坐标文件。 */
+    private static boolean watchCoordFile() {
         for (String p : COORD_PATHS) {
             try {
                 java.io.File f = new java.io.File(p);
@@ -357,15 +413,59 @@ public class HookEntry implements IXposedHookLoadPackage {
                 }
                 long mt = f.lastModified();
                 if (mt == lastMtime) {
-                    return;
+                    return true;
                 }
                 if (applyCoordFile(f, p)) {
                     lastMtime = mt;
                 }
-                return;
+                return true;
             } catch (Throwable t) {
                 log("coord watch fail (" + p + "): " + t);
             }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------- 上次围栏持久化（兜底）
+
+    /** 把当前围栏写入 LAST_FENCE_FILE（Provider/坐标文件成功取数后各存一份）。 */
+    private static void saveLastFence() {
+        try {
+            java.io.File dir = new java.io.File(DEBUG_DIR);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append(sLat).append(',').append(sLng).append('\n');
+            sb.append(sAddr == null ? "" : sAddr).append('\n');
+            sb.append(sProvince == null ? "" : sProvince).append(',')
+              .append(sCity == null ? "" : sCity).append(',')
+              .append(sDistrict == null ? "" : sDistrict).append('\n');
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(
+                    new java.io.File(dir, LAST_FENCE_FILE), false);
+            fos.write(sb.toString().getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable t) {
+            log("last fence save fail: " + t);
+        }
+    }
+
+    /** Provider 与坐标文件都不可用时，回退到上次围栏（mtime 变化才重载）。 */
+    private static void watchLastFence() {
+        try {
+            java.io.File f = new java.io.File(DEBUG_DIR, LAST_FENCE_FILE);
+            if (!f.exists()) {
+                return;
+            }
+            long mt = f.lastModified();
+            if (mt == lastFenceMtime) {
+                return;
+            }
+            if (applyCoordFile(f, f.getAbsolutePath())) {
+                lastFenceMtime = mt;
+            }
+        } catch (Throwable t) {
+            log("last fence watch fail: " + t);
         }
     }
 
@@ -404,6 +504,8 @@ public class HookEntry implements IXposedHookLoadPackage {
             }
             applyFence(lat, lng, addr, prov, city, dist);
             log("fence switched -> " + lat + "," + lng + " | " + addr);
+            // 坐标文件是用户显式放置的，视为权威来源，同步存一份"上次围栏"。
+            saveLastFence();
             return true;
         } catch (Throwable t) {
             log("coord parse fail (" + path + "): " + t);
@@ -412,7 +514,9 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static void loadOverrideCoord() {
-        watchCoordFile();
+        if (!watchCoordFile()) {
+            watchLastFence();
+        }
     }
 
     // ------------------------------------------------------------------ 地址 → 行政区
@@ -501,7 +605,8 @@ public class HookEntry implements IXposedHookLoadPackage {
         hookBdLocation(lpp.classLoader);
         hookLocationJson(lpp.classLoader);
         hookDeviceInfo(lpp.classLoader);
-        appendTrace("hooks installed (pkg=" + lpp.packageName + ", debug=" + sDebug + ")");
+        appendTrace("hooks installed (pkg=" + lpp.packageName + ", debug=" + sDebug
+                + ", real=" + sReal + ")");
         log("hooks installed");
     }
 
@@ -689,6 +794,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     refreshDrift();
+                    if (sReal) {
+                        return;   // 直通：放行真机值
+                    }
                     param.setResult(curLat);
                 }
             });
@@ -696,6 +804,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     refreshDrift();
+                    if (sReal) {
+                        return;   // 直通：放行真机值
+                    }
                     param.setResult(curLng);
                 }
             });
@@ -744,6 +855,10 @@ public class HookEntry implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(bd, "getPoiList", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        refreshDrift();
+                        if (sReal) {
+                            return;   // 直通：保留周边真实 POI
+                        }
                         param.setResult(null);
                     }
                 });
@@ -755,6 +870,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(bd, "getMockGnssProbability", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    refreshDrift();
+                    if (sReal) {
+                        return;   // 直通：保留真机的 mockProbability（OA 会把 -1 归一成 0）
+                    }
                     param.setResult(0);
                 }
             });
@@ -766,6 +885,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(bd, "getSatelliteNumber", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    refreshDrift();
+                    if (sReal) {
+                        return;   // 直通：保留真机卫星数
+                    }
                     Object res = param.getResult();
                     if (res instanceof Integer && ((Integer) res) > 0) {
                         return;
@@ -796,6 +919,9 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(clazz, method, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sReal) {
+                        return;   // 直通：地址/行政区等一律保留真机值
+                    }
                     String v = p.get();
                     if (v != null) {
                         param.setResult(v);
@@ -812,6 +938,9 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(clazz, method, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sReal) {
+                        return;   // 直通：保留真机值
+                    }
                     param.setResult(null);
                 }
             });
@@ -826,6 +955,9 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(clazz, method, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sReal) {
+                        return;   // 直通：保留真机值
+                    }
                     param.setResult("");
                 }
             });
@@ -853,6 +985,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                     Method numProp = cls.getMethod("addProperty", String.class, Number.class);
                     Method strProp = cls.getMethod("addProperty", String.class, String.class);
                     refreshDrift();
+                    if (sReal) {
+                        return;   // 直通：JSON 也用真机值，不做任何改写
+                    }
                     numProp.invoke(jo, "latitude", curLat);
                     numProp.invoke(jo, "longitude", curLng);
                     strProp.invoke(jo, "mockProbability", "0");
@@ -872,6 +1007,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                     }
                     // 把最终发给 H5 的关键字段落盘，便于 adb 直接核对
                     writeState("time=" + System.currentTimeMillis()
+                            + "\nreal=" + sReal
                             + "\nlat=" + curLat
                             + "\nlng=" + curLng
                             + "\naddress=" + sAddr

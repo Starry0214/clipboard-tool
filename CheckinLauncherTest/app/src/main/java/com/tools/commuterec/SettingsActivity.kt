@@ -51,6 +51,7 @@ class SettingsActivity : AppCompatActivity() {
         renderSlots()
         renderWorkdays()
         renderSlotDone()
+        renderRealLocation()
 
         // 清空触发记录：各时段重新武装，当前时段内可再次自动触发
         findViewById<MaterialButton>(R.id.btnClearSlotDone).setOnClickListener {
@@ -84,6 +85,28 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         renderPlaces()   // 从新增页返回刷新
         renderSlotDone()
+        renderRealLocation()
+    }
+
+    // ---------- 定位跟随（真实定位 / 生效地点） ----------
+    private fun renderRealLocation() {
+        val sw = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchRealLocation)
+        val desc = findViewById<TextView>(R.id.realLocationDesc)
+        val on = config.isRealLocation()
+        // 回填开关状态时先摘掉监听，避免误触发一次写入与 toast
+        sw.setOnCheckedChangeListener(null)
+        sw.isChecked = on
+        sw.setOnCheckedChangeListener { _, checked ->
+            config.setRealLocation(checked)
+            renderRealLocation()
+            toast(if (checked) "已改为「使用手机自身定位」" else "已改为「按生效地点定位」")
+        }
+        val place = config.getActivePlace()
+        desc.text = if (on) {
+            "开启中：跟随手机当前位置 · 约 3 秒生效"
+        } else {
+            "关闭时按「生效地点」定位" + (place?.let { "（${it.name}）" } ?: "（未设置地点）")
+        }
     }
 
     // ---------- 地点 ----------
