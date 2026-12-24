@@ -346,6 +346,10 @@ class LocalStore(context: Context) {
      * ②修复 alpha 全 0 的历史图片（Windows 端旧版同步来的剪贴板 DIB 位图 alpha 不可信）。
      * 大图全部走采样解码（makeThumb 内部），避免全尺寸解码 OOM。启动时调用一次。 */
     fun repairTransparentImages() {
+        // 超过 1600 万像素的图片跳过整图 alpha 修复（不可能是旧版剪贴板 DIB 截图），避免 OOM
+        val maxAlphaScanPixels = 16_000_000L
+        // 超过 25 MiB 的文件跳过 f.readBytes() 整文件读入内存
+        val maxReadBytes = 25L * 1024L * 1024L
         // ①②（thumb 缺失/alpha 全 0）只需扫 image；③ file 条目改判图片要扫 file——一次遍历 type IN (image,file)
         db.rawQuery("SELECT id, type, content, thumb FROM entries WHERE type IN ('image','file')", null).use { c ->
             while (c.moveToNext()) {
@@ -356,56 +360,90 @@ class LocalStore(context: Context) {
                 try {
                     val f = File(content)
                     if (!f.exists()) continue
-                    val bytes = f.readBytes()
-                    if (bytes.isEmpty()) continue
+                    val fileLen = f.length()
+                    if (fileLen <= 0L) continue
+                    // 先仅探测图片尺寸，不把原图字节或全尺寸位图读进内存
+                    if (type == "file" && !isImageExt(f.name)) continue
+                    val probe = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(f.absolutePath, probe)
+                    if (probe.outWidth <= 0 || probe.outHeight <= 0) continue
                     // ③ 历史误分类：file 条目实为图片（Windows 旧版把手机 clip_file 携带的图片盲按 file 入库，
                     //    无缩略图显示「图」字占位）→ 按扩展名改判 image + 补缩略图；hash 不动（同为文件字节哈希）。
                     //    解码失败（假图/WPS 加密媒体）保持 file 不动。与 Windows RepairFileImages 同构。
                     if (type == "file") {
-                        if (!isImageExt(f.name)) continue
-                        val probe = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probe)
-                        if (probe.outWidth <= 0 || probe.outHeight <= 0) continue
-                        val thumb = makeThumb(bytes) ?: continue
+                        if (fileLen > maxReadBytes) continue
+                        val thumb = makeThumb(f.readBytes()) ?: continue
                         db.execSQL("UPDATE entries SET type = 'image', thumb = ? WHERE id = ?",
                             arrayOf(thumb, id.toString()))
                         continue
                     }
                     // ① thumb 缺失 → 直接补（makeThumb 内部采样解码，大图安全）
                     if (!hasThumb) {
-                        val thumb = makeThumb(bytes)
+                        if (fileLen > maxReadBytes) continue
+                        val thumb = makeThumb(f.readBytes())
                         if (thumb != null) {
                             db.execSQL("UPDATE entries SET thumb = ? WHERE id = ?", arrayOf(thumb, id.toString()))
                         }
                         continue // 不透明图补完即可；透明图由 makeThumb 合成白底，无需再走 alpha 分支
                     }
-                    // ② alpha 修复（仅对已有 thumb 的条目）
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-                    if (!bmp.hasAlpha()) continue
-                    val px = IntArray(bmp.width * bmp.height)
-                    bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                    var allZero = true
-                    for (j in px.indices) {
-                        if (android.graphics.Color.alpha(px[j]) != 0) { allZero = false; break }
+                    // ② alpha 修复（仅对已有 thumb 且像素数在安全阈值内的条目）
+                    val pixels = probe.outWidth.toLong() * probe.outHeight.toLong()
+                    if (pixels <= 0L || pixels > maxAlphaScanPixels) continue
+                    val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue
+                    val allZero = try {
+                        if (!bmp.hasAlpha()) {
+                            false
+                        } else {
+                            // 逐行扫描 alpha，避免整图分配 IntArray(width * height) 触发 OOM
+                            val row = IntArray(bmp.width)
+                            var zero = true
+                            outer@ for (y in 0 until bmp.height) {
+                                bmp.getPixels(row, 0, bmp.width, 0, y, bmp.width, 1)
+                                for (x in row.indices) {
+                                    if (android.graphics.Color.alpha(row[x]) != 0) {
+                                        zero = false
+                                        break@outer
+                                    }
+                                }
+                            }
+                            zero
+                        }
+                    } finally {
+                        bmp.recycle()
                     }
                     if (!allZero) continue
                     // alpha 全 0：剪贴板 DIB 不可信 alpha——丢弃 alpha 保留 RGB（与 Windows 端 Bgr24 直通等效）。
                     // 用 inPremultiplied=false 重新解码，getPixels 才能拿到未预乘的 RGB（否则 alpha=0 时 RGB 已被预乘为 0）
-                    val opts = android.graphics.BitmapFactory.Options().apply {
-                        inPremultiplied = false
+                    val opts = BitmapFactory.Options().apply { inPremultiplied = false }
+                    val raw = BitmapFactory.decodeFile(f.absolutePath, opts) ?: continue
+                    val outBytes = try {
+                        val w = raw.width
+                        val h = raw.height
+                        val opaque = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        try {
+                            val row = IntArray(w)
+                            for (y in 0 until h) {
+                                raw.getPixels(row, 0, w, 0, y, w, 1)
+                                for (x in row.indices) row[x] = row[x] or 0xFF000000.toInt()
+                                opaque.setPixels(row, 0, w, 0, y, w, 1)
+                            }
+                            val out = ByteArrayOutputStream()
+                            opaque.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            out.toByteArray()
+                        } finally {
+                            opaque.recycle()
+                        }
+                    } finally {
+                        raw.recycle()
                     }
-                    val raw = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        ?: continue
-                    val px2 = IntArray(raw.width * raw.height)
-                    raw.getPixels(px2, 0, raw.width, 0, 0, raw.width, raw.height)
-                    for (j in px2.indices) px2[j] = px2[j] or 0xFF000000.toInt()
-                    val opaque = Bitmap.createBitmap(px2, raw.width, raw.height, Bitmap.Config.ARGB_8888)
-                    val out = ByteArrayOutputStream()
-                    opaque.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    f.writeBytes(out.toByteArray())
-                    val thumb = makeThumb(out.toByteArray())
-                    db.execSQL("UPDATE entries SET thumb = ? WHERE id = ?",
-                        arrayOf(thumb, id.toString()))
+                    f.writeBytes(outBytes)
+                    val thumb = makeThumb(outBytes)
+                    if (thumb != null) {
+                        db.execSQL("UPDATE entries SET thumb = ? WHERE id = ?",
+                            arrayOf(thumb, id.toString()))
+                    }
+                } catch (_: OutOfMemoryError) {
+                    // 单张异常大图 OOM 不应导致启动自愈线程崩溃杀进程
                 } catch (_: Exception) { }
             }
         }

@@ -34,7 +34,10 @@ class AppState : Application() {
         // 启动自愈（补缺失缩略图 + alpha 修复）放后台线程：全量遍历图片 readBytes+解码在
         // 主线程会卡启动（107+ 张图），后台慢慢修，列表缩略图由 ThumbImage 按需补/显占位
         Thread {
-            try { store.repairTransparentImages() } catch (_: Exception) {}
+            try {
+                store.repairTransparentImages()
+            } catch (_: OutOfMemoryError) {
+            } catch (_: Exception) {}
         }.start()
         // 已登录则自动启动同步（重启后无需重新登录）
         if (token.isNotEmpty()) syncService?.start()
