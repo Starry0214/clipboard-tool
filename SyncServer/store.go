@@ -1,11 +1,10 @@
 package main
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -31,11 +30,46 @@ type Device struct {
 }
 
 type Message struct {
-	Type           string          `json:"type"`
-	OriginDeviceID int64           `json:"originDeviceId"`
-	Seq            int64           `json:"seq"`
-	Ts             int64           `json:"ts"`
-	Payload        json.RawMessage `json:"payload"`
+	Type           string  `json:"type"`
+	OriginDeviceID int64   `json:"originDeviceId"`
+	Seq            int64   `json:"seq"`
+	Ts             int64   `json:"ts"`
+	Payload        Payload `json:"payload"`
+}
+
+// Payload 兼容 TEXT/BLOB 存储的 payload 字节：modernc 驱动对 TEXT 列返回 string、
+// BLOB 返回 []byte，直接 Scan 到 json.RawMessage 会因 TEXT 报 unsupported Scan（整个 history 500）。
+// 自定义 Scanner + 原样 Marshal/Unmarshal（非法 JSON 由 json.RawMessage 语义兜底）。
+type Payload []byte
+
+func (p *Payload) Scan(v any) error {
+	switch x := v.(type) {
+	case []byte:
+		*p = append((*p)[:0], x...)
+	case string:
+		*p = []byte(x)
+	case nil:
+		*p = nil
+	default:
+		return fmt.Errorf("payload: unsupported Scan type %T", v)
+	}
+	return nil
+}
+
+func (p Payload) MarshalJSON() ([]byte, error) {
+	if len(p) == 0 {
+		return []byte("{}"), nil
+	}
+	// 非法 JSON payload 输出 null（而不是让整个 history 编码失败）：单条坏数据不拖垮全量同步
+	if json.Valid(p) {
+		return p, nil
+	}
+	return []byte("null"), nil
+}
+
+func (p *Payload) UnmarshalJSON(b []byte) error {
+	*p = append((*p)[:0], b...)
+	return nil
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -89,9 +123,51 @@ CREATE TABLE IF NOT EXISTS media (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_ts ON messages(user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_user_seq ON messages(user_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
 CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_media_created_at ON media(created_at);`)
+	if err != nil {
+		return err
+	}
+	if err := addColumn(s.db, "messages", "hash", "TEXT"); err != nil {
+		return err
+	}
+	if err := addColumn(s.db, "media", "hash", "TEXT"); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+CREATE TABLE IF NOT EXISTS pins (
+	user_id INTEGER NOT NULL,
+	hash TEXT NOT NULL,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (user_id, hash)
+);`)
+	return err
+}
+
+// addColumn 检查列是否存在，不存在才 ALTER TABLE（迁移幂等）。
+func addColumn(db *sql.DB, table, col, decl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == col {
+			return nil
+		}
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl)
 	return err
 }
 
@@ -157,22 +233,44 @@ func (s *Store) TouchDevice(deviceID int64) error {
 	return err
 }
 
-// InsertMessage 插入消息，seq 取行 id（AUTOINCREMENT 永不复用）：
-// 删除消息后 MAX(seq)+1 会回落重用，破坏客户端 seq 去重，故不能用。
 func (s *Store) InsertMessage(userID, originDeviceID int64, msgType string, payload []byte) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload) VALUES(?, ?, ?, ?, ?, ?)`,
-		userID, originDeviceID, msgType, 0, time.Now().UnixMilli(), payload)
+	seq, err := s.nextSeq(userID)
 	if err != nil {
 		return 0, err
 	}
-	id, err := res.LastInsertId()
+	// hash 列：内容消息存内容哈希，delete/pin 存 payload 中的内容哈希（供 cleanup 标记匹配），其余为 NULL
+	var hash any
+	switch msgType {
+	case "clip_text":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.Text != "" {
+			hash = sha256Hex("text\x00" + p.Text)
+		}
+	case "clip_image", "clip_file":
+		var p struct {
+			MediaID int64 `json:"mediaId"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.MediaID > 0 {
+			if h, ok := s.MediaHash(userID, p.MediaID); ok {
+				hash = h
+			}
+		}
+	case "delete", "pin":
+		var p struct {
+			Hash string `json:"hash"`
+		}
+		if json.Unmarshal(payload, &p) == nil && p.Hash != "" {
+			hash = p.Hash
+		}
+	}
+	res, err := s.db.Exec(`INSERT INTO messages(user_id, origin_device_id, type, seq, ts, payload, hash) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		userID, originDeviceID, msgType, seq, time.Now().UnixMilli(), payload, hash)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := s.db.Exec(`UPDATE messages SET seq = ? WHERE id = ?`, id, id); err != nil {
-		return 0, err
-	}
-	return id, nil
+	return res.LastInsertId()
 }
 
 // MessageByID 按主键 O(1) 读取单条消息，避免写入后全量拉取历史。
@@ -183,8 +281,16 @@ func (s *Store) MessageByID(id int64) (Message, error) {
 	return m, err
 }
 
+func (s *Store) nextSeq(userID int64) (int64, error) {
+	var seq int64
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE user_id = ?`, userID).Scan(&seq)
+	return seq, err
+}
+
+// MessagesSince 返回该用户 seq > since 的消息（since 即客户端持久化的 SyncLastSeq，按 seq 增量，
+// 与控制消息/内容消息统一排序；旧实现按 ts 过滤导致客户端传 seq 恒真、每次都拉全量历史——慢网下超时丢同步）。
 func (s *Store) MessagesSince(userID int64, since int64) ([]Message, error) {
-	rows, err := s.db.Query(`SELECT type, origin_device_id, seq, ts, payload FROM messages WHERE user_id = ? AND ts > ? ORDER BY ts`, userID, since)
+	rows, err := s.db.Query(`SELECT type, origin_device_id, seq, ts, payload FROM messages WHERE user_id = ? AND seq > ? ORDER BY seq`, userID, since)
 	if err != nil {
 		return nil, err
 	}
@@ -201,12 +307,35 @@ func (s *Store) MessagesSince(userID int64, since int64) ([]Message, error) {
 }
 
 func (s *Store) InsertMedia(userID int64, data []byte) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO media(user_id, data, created_at) VALUES(?, ?, ?)`,
-		userID, data, time.Now().UnixMilli())
+	res, err := s.db.Exec(`INSERT INTO media(user_id, data, hash, created_at) VALUES(?, ?, ?, ?)`,
+		userID, data, sha256Hex(string(data)), time.Now().UnixMilli())
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// MediaHash 返回指定 media 的内容哈希（clip_image/clip_file 入库时复用）。
+func (s *Store) MediaHash(userID, mediaID int64) (string, bool) {
+	var h sql.NullString
+	if err := s.db.QueryRow(`SELECT hash FROM media WHERE id = ? AND user_id = ?`, mediaID, userID).Scan(&h); err != nil || !h.Valid {
+		return "", false
+	}
+	return h.String, true
+}
+
+// UpsertPin 置顶/取消置顶（幂等，按 user_id+hash 维度）。
+func (s *Store) UpsertPin(userID int64, hash string, pinned bool) error {
+	_, err := s.db.Exec(`INSERT INTO pins(user_id, hash, pinned, updated_at) VALUES(?, ?, ?, ?)
+		ON CONFLICT(user_id, hash) DO UPDATE SET pinned = excluded.pinned, updated_at = excluded.updated_at`,
+		userID, hash, pinned, time.Now().UnixMilli())
+	return err
+}
+
+// DeletePin 彻底删除置顶条目时移除其置顶标记（软删除，内容由 cleanup 清除）。
+func (s *Store) DeletePin(userID int64, hash string) error {
+	_, err := s.db.Exec(`DELETE FROM pins WHERE user_id = ? AND hash = ?`, userID, hash)
+	return err
 }
 
 func (s *Store) GetMedia(userID, mediaID int64) ([]byte, error) {
@@ -215,125 +344,61 @@ func (s *Store) GetMedia(userID, mediaID int64) ([]byte, error) {
 	return data, err
 }
 
-// DeleteMessagesByHash 删除该账号下内容哈希匹配的消息（文本按 "text\0内容" 哈希、图片按字节哈希），
-// 并清理不再被任何消息引用的媒体；返回删除的消息数。
-func (s *Store) DeleteMessagesByHash(userID int64, hash string) (int64, error) {
-	rows, err := s.db.Query(`SELECT id, type, payload FROM messages WHERE user_id = ?`, userID)
+// AllUserIDs 返回有数据的用户列表（cleanup 按用户遍历，严格用户隔离）。
+func (s *Store) AllUserIDs() ([]int64, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT user_id FROM messages UNION SELECT DISTINCT user_id FROM media`)
 	if err != nil {
-		return 0, err
-	}
-	type candidate struct {
-		id      int64
-		msgType string
-		mediaID int64
-		text    string
-	}
-	var candidates []candidate
-	for rows.Next() {
-		var id int64
-		var msgType string
-		var payload []byte
-		if err := rows.Scan(&id, &msgType, &payload); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		var p struct {
-			Text    string `json:"text"`
-			MediaID int64  `json:"mediaId"`
-		}
-		json.Unmarshal(payload, &p)
-		candidates = append(candidates, candidate{id: id, msgType: msgType, mediaID: p.MediaID, text: p.Text})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	type match struct {
-		id      int64
-		mediaID int64
-	}
-	var matches []match
-	for _, c := range candidates {
-		var h string
-		switch c.msgType {
-		case "clip_text":
-			if c.text == "" {
-				continue
-			}
-			h = hashText(c.text)
-		case "clip_image":
-			if c.mediaID == 0 {
-				continue
-			}
-			data, err := s.GetMedia(userID, c.mediaID)
-			if err != nil {
-				continue
-			}
-			h = hashBytes(data)
-		default:
-			continue // clip_file 本地哈希为路径，无法跨端匹配，不支持彻底删除
-		}
-		if h != hash {
-			continue
-		}
-		matches = append(matches, match{c.id, c.mediaID})
-	}
-
-	for _, m := range matches {
-		if _, err := s.db.Exec(`DELETE FROM messages WHERE id = ? AND user_id = ?`, m.id, userID); err != nil {
-			return 0, err
-		}
-		if m.mediaID != 0 {
-			refs, err := s.countMediaRefs(userID, m.mediaID)
-			if err == nil && refs == 0 {
-				s.db.Exec(`DELETE FROM media WHERE id = ? AND user_id = ?`, m.mediaID, userID)
-			}
-		}
-	}
-	return int64(len(matches)), nil
-}
-
-// countMediaRefs 统计该账号下仍引用指定媒体的消息数（精确解析 payload）。
-func (s *Store) countMediaRefs(userID, mediaID int64) (int64, error) {
-	rows, err := s.db.Query(`SELECT payload FROM messages WHERE user_id = ? AND type IN ('clip_image','clip_file')`, userID)
-	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer rows.Close()
-	var n int64
+	var ids []int64
 	for rows.Next() {
-		var payload []byte
-		if err := rows.Scan(&payload); err != nil {
-			return 0, err
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
-		var p struct {
-			MediaID int64 `json:"mediaId"`
-		}
-		if json.Unmarshal(payload, &p) == nil && p.MediaID == mediaID {
-			n++
-		}
+		ids = append(ids, id)
 	}
-	return n, rows.Err()
+	return ids, rows.Err()
 }
 
-func hashText(text string) string { return hashBytes([]byte("text\x00" + text)) }
-
-func hashBytes(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func (s *Store) Cleanup(olderThan int64) (int, error) {
-	res, err := s.db.Exec(`DELETE FROM messages WHERE ts < ?`, olderThan)
+// Cleanup 软删除：删除该用户被 delete/clear 标记的内容消息（置顶除外）、超期消息、无引用超期 media。
+// 所有 SQL 均带 user_id，严格用户隔离；置顶内容（pins.pinned=1）永不清理。
+func (s *Store) Cleanup(userID, olderThan int64) (int, error) {
+	// 1) 被 delete 记录标记的内容消息（delete 记录的 hash 存于 messages.hash 列）
+	res, err := s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+		AND hash IN (SELECT hash FROM messages WHERE user_id = ? AND type = 'delete')`, userID, userID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	res, err = s.db.Exec(`DELETE FROM media WHERE created_at < ?`, olderThan)
+
+	// 2) 最近一次 clear 时间点之前的非置顶内容消息
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND type IN ('clip_text','clip_image','clip_file')
+		AND ts <= (SELECT COALESCE(MAX(ts), 0) FROM messages WHERE user_id = ? AND type = 'clear')
+		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, userID, userID)
 	if err != nil {
 		return 0, err
 	}
 	m, _ := res.RowsAffected()
-	return int(n + m), nil
+	n += m
+
+	// 3) 超期消息兜底（delete/pin/clear 控制消息与超期内容；置顶内容保留）
+	res, err = s.db.Exec(`DELETE FROM messages WHERE user_id = ? AND ts < ?
+		AND (hash IS NULL OR hash NOT IN (SELECT hash FROM pins WHERE user_id = ? AND pinned = 1))`, userID, olderThan, userID)
+	if err != nil {
+		return 0, err
+	}
+	k, _ := res.RowsAffected()
+	n += k
+
+	// 4) 无引用且超期的 media（被现存 clip_image/clip_file 消息引用的保留；内容消息已删则引用消失）
+	res, err = s.db.Exec(`DELETE FROM media WHERE user_id = ? AND created_at < ? AND id NOT IN (
+		SELECT DISTINCT CAST(json_extract(payload, '$.mediaId') AS INTEGER)
+		FROM messages WHERE user_id = ? AND type IN ('clip_image', 'clip_file'))`, userID, olderThan, userID)
+	if err != nil {
+		return 0, err
+	}
+	l, _ := res.RowsAffected()
+	return int(n + l), nil
 }

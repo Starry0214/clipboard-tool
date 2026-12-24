@@ -1,7 +1,9 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -76,8 +78,9 @@ func TestMessagesAndMedia(t *testing.T) {
 	if err != nil || len(msgs) != 1 || msgs[0].Type != "clip_text" || string(msgs[0].Payload) != string(payload) || msgs[0].Seq != 1 {
 		t.Fatalf("MessagesSince = %+v, %v", msgs, err)
 	}
-	if got, err := s.MessagesSince(uid, msgs[0].Ts); err != nil || len(got) != 0 {
-		t.Fatalf("MessagesSince(since=ts) = %+v, %v", got, err)
+	// 增量过滤按 seq（客户端 SyncLastSeq 语义）：since=首条 seq 后应无更旧消息
+	if got, err := s.MessagesSince(uid, msgs[0].Seq); err != nil || len(got) != 0 {
+		t.Fatalf("MessagesSince(since=%d) = %+v, %v", msgs[0].Seq, got, err)
 	}
 
 	mediaID, err := s.InsertMedia(uid, []byte("PNGDATA"))
@@ -110,11 +113,221 @@ func TestCleanup(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid); err != nil {
 		t.Fatal(err)
 	}
-	n, err := s.Cleanup(now - 7*24*3600*1000)
+	n, err := s.Cleanup(uid, now-7*24*3600*1000)
 	if err != nil || n != 2 {
 		t.Fatalf("Cleanup = %d, %v; want 2", n, err)
 	}
 	if msgs, _ := s.MessagesSince(uid, 0); len(msgs) != 0 {
 		t.Fatalf("messages remain: %+v", msgs)
+	}
+}
+
+func TestCleanupSoftDelete(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+	now := time.Now().UnixMilli()
+
+	// 内容消息：old（超期非置顶，8 天前）
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"old"}`))
+	// 内容消息：被 delete 标记的 clip_image（含 media）
+	mid, _ := s.InsertMedia(uid, []byte("img"))
+	_, _ = s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d,"name":"a.png","size":3}`, mid)))
+	_, _ = s.InsertMessage(uid, did, "delete", []byte(`{"hash":"`+sha256Hex("img")+`"}`))
+	// 置顶内容：新消息，置顶
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"pinned"}`))
+	_ = s.UpsertPin(uid, sha256Hex("text\x00pinned"), true)
+	// clear 标记：清空时间点之前的内容
+	_, _ = s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"before-clear"}`))
+	_, _ = s.InsertMessage(uid, did, "clear", []byte(`{}`))
+
+	// 把 old 的 ts 改到 8 天前（超期）；media 一并改超期（media 独立 7 天保留期，超期且无引用才删）
+	_, _ = s.db.Exec(`UPDATE messages SET ts = ? WHERE payload = ?`, now-8*24*3600*1000, `{"text":"old"}`)
+	_, _ = s.db.Exec(`UPDATE media SET created_at = ? WHERE user_id = ?`, now-8*24*3600*1000, uid)
+
+	n, err := s.Cleanup(uid, now-7*24*3600*1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("expected cleanup to delete something")
+	}
+	// old（超期）已删、delete 标记的 clip_image 已删、before-clear 被 clear 标记删 → 只剩置顶的 clip_text
+	var clipTextCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE type='clip_text'`).Scan(&clipTextCount); err != nil {
+		t.Fatal(err)
+	}
+	if clipTextCount != 1 {
+		t.Fatalf("expected exactly 1 clip_text (pinned), got %d", clipTextCount)
+	}
+	// delete 标记的 clip_image 已删
+	var imgCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE type='clip_image'`).Scan(&imgCount); err != nil {
+		t.Fatal(err)
+	}
+	if imgCount != 0 {
+		t.Fatalf("delete-marked clip_image should be gone, got %d", imgCount)
+	}
+	// 其 media 无引用应被删
+	var mediaCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM media`).Scan(&mediaCount); err != nil {
+		t.Fatal(err)
+	}
+	if mediaCount != 0 {
+		t.Fatalf("expected media cleaned, got %d", mediaCount)
+	}
+	// 用户隔离：用户 B 的数据不受用户 A 清理影响
+	uid2, _ := s.CreateUser("bob", "hash2")
+	did2, _ := s.CreateDevice(uid2, "phone2", "th2")
+	_, _ = s.InsertMessage(uid2, did2, "clip_text", []byte(`{"text":"other"}`))
+	if _, err := s.Cleanup(uid, now-7*24*3600*1000); err != nil {
+		t.Fatal(err)
+	}
+	var otherCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE user_id=?`, uid2).Scan(&otherCount); err != nil {
+		t.Fatal(err)
+	}
+	if otherCount != 1 {
+		t.Fatalf("user B data affected by user A cleanup: %d", otherCount)
+	}
+}
+
+func TestMigrateAddsPinAndHashColumns(t *testing.T) {
+	s := openTestStore(t)
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pins'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatal("pins table missing after migrate")
+	}
+	for _, table := range []string{"messages", "media"} {
+		rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cols []string
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+				t.Fatal(err)
+			}
+			cols = append(cols, name)
+		}
+		rows.Close()
+		hasHash := false
+		for _, c := range cols {
+			if c == "hash" {
+				hasHash = true
+			}
+		}
+		if !hasHash {
+			t.Fatalf("%s missing hash column", table)
+		}
+	}
+	// addColumn 幂等：再次调用不报错
+	if err := addColumn(s.db, "messages", "hash", "TEXT"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInsertMessageHash(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	did, _ := s.CreateDevice(uid, "phone", "th1")
+
+	// clip_text：内容哈希
+	if _, err := s.InsertMessage(uid, did, "clip_text", []byte(`{"text":"hello"}`)); err != nil {
+		t.Fatal(err)
+	}
+	exp := sha256Hex("text\x00hello")
+	var got string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='clip_text'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != exp {
+		t.Fatalf("clip_text hash = %q, want %q", got, exp)
+	}
+
+	// clip_image：从 media 表取 hash
+	mid, err := s.InsertMedia(uid, []byte("img-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d,"name":"a.png","size":9}`, mid))); err != nil {
+		t.Fatal(err)
+	}
+	var imgHash string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='clip_image'`).Scan(&imgHash); err != nil {
+		t.Fatal(err)
+	}
+	if imgHash != sha256Hex("img-bytes") {
+		t.Fatalf("clip_image hash = %q, want %q", imgHash, sha256Hex("img-bytes"))
+	}
+
+	// delete：payload.hash 存 messages.hash
+	if _, err := s.InsertMessage(uid, did, "delete", []byte(`{"hash":"abc123"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var delHash string
+	if err := s.db.QueryRow(`SELECT hash FROM messages WHERE type='delete'`).Scan(&delHash); err != nil {
+		t.Fatal(err)
+	}
+	if delHash != "abc123" {
+		t.Fatalf("delete hash = %q, want abc123", delHash)
+	}
+}
+
+func TestPinUpsert(t *testing.T) {
+	s := openTestStore(t)
+	uid, _ := s.CreateUser("alice", "hash1")
+	if err := s.UpsertPin(uid, "h1", true); err != nil {
+		t.Fatal(err)
+	}
+	var pinned int
+	if err := s.db.QueryRow(`SELECT pinned FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned != 1 {
+		t.Fatal("pinned should be 1")
+	}
+	// 更新为取消置顶
+	if err := s.UpsertPin(uid, "h1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT pinned FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned != 0 {
+		t.Fatal("pinned should be 0 after unpin")
+	}
+	// DeletePin 移除记录
+	if err := s.DeletePin(uid, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pins WHERE user_id=? AND hash='h1'`, uid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("pin record should be gone")
+	}
+	// 用户隔离：用户 A 的 pin 不受用户 B 的 delete 影响
+	if err := s.UpsertPin(uid, "h2", true); err != nil {
+		t.Fatal(err)
+	}
+	uid2, _ := s.CreateUser("bob", "hash2")
+	if err := s.DeletePin(uid2, "h2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pins WHERE user_id=? AND hash='h2'`, uid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatal("user A's pin must survive user B's delete")
 	}
 }

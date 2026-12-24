@@ -32,7 +32,8 @@ func TestHistory(t *testing.T) {
 		t.Fatalf("messages = %+v", out.Messages)
 	}
 
-	req = httptest.NewRequest("GET", "/api/history?since="+fmt.Sprint(out.Messages[1].Ts), nil)
+	// since 按 seq 增量过滤（客户端传 SyncLastSeq）：seq=2 之后无消息
+	req = httptest.NewRequest("GET", "/api/history?since="+fmt.Sprint(out.Messages[1].Seq), nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	rec = httptest.NewRecorder()
 	a.mux.ServeHTTP(rec, req)

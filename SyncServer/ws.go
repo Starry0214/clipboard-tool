@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"sync"
@@ -71,9 +72,86 @@ func (h *Hub) broadcast(userID int64, originDeviceID int64, msg []byte) {
 	}
 }
 
+// broadcastAll 广播给该用户所有 WS 连接（含发送方自己）：signal 只是"有新数据"通知不含内容，
+// 多发给自己无害且必要——同一台机器可能跑多个实例（开发期 dev exe + 安装版并存），按 deviceID
+// 排除会把 signal 从所有实例全部漏掉；seq 游标与哈希去重天然幂等。（2026-09-14 E2E 实测踩中）
+func (h *Hub) broadcastAll(userID int64, msg []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.conns[userID] {
+		select {
+		case c.send <- msg:
+		default:
+			close(c.send)
+			delete(h.conns[userID], c)
+		}
+	}
+}
+
 type wsIncoming struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+}
+
+// saveAndSignal 消息落库 + 特殊类型（pin/delete）前置处理 + WS 只广播 {type:"signal",seq} 通知。
+// 「WS 仅做新数据信号，不传数据」定稿（2026-09-14）：接收端收到 signal 后走 HTTP /api/history
+// 增量拉取真实内容——慢媒体下载不再占用推送通道，也不把后续消息堵在串行应用里；
+// 发送端改走 HTTP POST /api/message（见 message.go），彻底摆脱「WS 未连接发不出」。
+// 返回落库后的 seq；任何一步失败返回 error（调用方决定回 HTTP 错误还是断开 WS）。
+func (a *app) saveAndSignal(userID, originDeviceID int64, in wsIncoming) (int64, error) {
+	switch in.Type {
+	case "pin":
+		var p struct {
+			Hash   string `json:"hash"`
+			Pinned bool   `json:"pinned"`
+		}
+		if json.Unmarshal(in.Payload, &p) == nil && p.Hash != "" {
+			if err := a.store.UpsertPin(userID, p.Hash, p.Pinned); err != nil {
+				log.Printf("upsert pin: %v", err)
+			}
+		}
+	case "delete":
+		// 彻底删除：清除该 hash 的置顶标记（内容消息与 media 由 cleanup 按标记清除）
+		var p struct {
+			Hash string `json:"hash"`
+		}
+		if json.Unmarshal(in.Payload, &p) == nil && p.Hash != "" {
+			if err := a.store.DeletePin(userID, p.Hash); err != nil {
+				log.Printf("delete pin: %v", err)
+			}
+		}
+	}
+	seq, err := a.store.InsertMessage(userID, originDeviceID, in.Type, in.Payload)
+	if err != nil {
+		return 0, err
+	}
+	out, _ := json.Marshal(map[string]any{"type": "signal", "seq": seq})
+	a.hub.broadcastAll(userID, out)
+	return seq, nil
+}
+
+// handlePostMessage：内容/标记消息的 HTTP 发送通道（POST /api/message，body 同 WS 信封
+// {type,payload}）。与 WS 上行完全同一落库+广播逻辑；老客户端继续走 WS 上行不受影响。
+func (a *app) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	dev := deviceFrom(r)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read body")
+		return
+	}
+	var in wsIncoming
+	if err := json.Unmarshal(body, &in); err != nil || in.Type == "" {
+		writeError(w, http.StatusBadRequest, "invalid envelope")
+		return
+	}
+	seq, err := a.saveAndSignal(dev.UserID, dev.ID, in)
+	if err != nil {
+		log.Printf("post message: user=%d type=%s: %v", dev.UserID, in.Type, err)
+		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]int64{"seq": seq})
 }
 
 func (a *app) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -117,54 +195,11 @@ func (c *conn) readLoop(a *app) {
 		if err := json.Unmarshal(data, &in); err != nil || in.Type == "" {
 			continue
 		}
-		if in.Type == "delete" {
-			var d struct {
-				Hash string `json:"hash"`
-			}
-			if err := json.Unmarshal(in.Payload, &d); err != nil || d.Hash == "" {
-				continue
-			}
-			if _, err := a.store.DeleteMessagesByHash(c.userID, d.Hash); err != nil {
-				log.Printf("delete messages: %v", err)
-				continue
-			}
-			// delete 记录落库（带 seq）：客户端手动同步时可拉到并应用；自动推送不应用删除
-			mid, err := a.store.InsertMessage(c.userID, c.deviceID, "delete", in.Payload)
-			if err != nil {
-				log.Printf("insert delete message: %v", err)
-				continue
-			}
-			last, err := a.store.MessageByID(mid)
-			if err != nil {
-				continue
-			}
-			out, _ := json.Marshal(map[string]any{
-				"type":           "delete",
-				"originDeviceId": c.deviceID,
-				"seq":            last.Seq,
-				"ts":             last.Ts,
-				"payload":        json.RawMessage(in.Payload),
-			})
-			a.hub.broadcast(c.userID, c.deviceID, out)
-			continue
-		}
-		mid, err := a.store.InsertMessage(c.userID, c.deviceID, in.Type, in.Payload)
-		if err != nil {
+		// 落库+signal 广播与 HTTP POST /api/message 共用同一逻辑（见 saveAndSignal）
+		if _, err := a.saveAndSignal(c.userID, c.deviceID, in); err != nil {
 			log.Printf("insert message: %v", err)
 			continue
 		}
-		last, err := a.store.MessageByID(mid)
-		if err != nil {
-			continue
-		}
-		out, _ := json.Marshal(map[string]any{
-			"type":           last.Type,
-			"originDeviceId": last.OriginDeviceID,
-			"seq":            last.Seq,
-			"ts":             last.Ts,
-			"payload":        json.RawMessage(last.Payload),
-		})
-		a.hub.broadcast(c.userID, c.deviceID, out)
 	}
 }
 

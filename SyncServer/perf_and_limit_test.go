@@ -229,16 +229,23 @@ func TestWSBroadcastUsesMessageByID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ws: %v", err)
 	}
-	var env Message
+	var env struct {
+		Type string `json:"type"`
+		Seq  int64  `json:"seq"`
+	}
 	if err := json.Unmarshal(got, &env); err != nil {
 		t.Fatalf("unmarshal broadcast: %v raw=%s", err, string(got))
 	}
-	if env.Type != "clip_text" || env.Seq <= 0 || !strings.Contains(string(env.Payload), "latest-via-ws") {
-		t.Fatalf("unexpected broadcast message: %+v", env)
+	if env.Type != "signal" || env.Seq <= 0 {
+		t.Fatalf("unexpected broadcast signal: %+v", env)
+	}
+	msgs, err := s.MessagesSince(uid.ID, 0)
+	if err != nil || len(msgs) != 2 || !strings.Contains(string(msgs[1].Payload), "latest-via-ws") {
+		t.Fatalf("expected latest message in MessagesSince, got %+v err=%v", msgs, err)
 	}
 }
 
-func TestDeleteMessagesByHashNoDeadlockSingleConn(t *testing.T) {
+func TestCleanupSoftDeleteNoDeadlockSingleConn(t *testing.T) {
 	_, s := newTestApp(t)
 	uid, _ := s.CreateUser("alice", "hash")
 	did, _ := s.CreateDevice(uid, "pc", "tokhash")
@@ -259,41 +266,38 @@ func TestDeleteMessagesByHashNoDeadlockSingleConn(t *testing.T) {
 	if _, err := s.InsertMessage(uid, did, "clip_image", []byte(fmt.Sprintf(`{"mediaId":%d}`, mKeep))); err != nil {
 		t.Fatalf("InsertMessage keep: %v", err)
 	}
+	targetHash := sha256Hex(string(imgTarget))
+	if _, err := s.InsertMessage(uid, did, "delete", []byte(fmt.Sprintf(`{"hash":"%s"}`, targetHash))); err != nil {
+		t.Fatalf("InsertMessage delete marker: %v", err)
+	}
 
 	type res struct {
-		n   int64
+		n   int
 		err error
 	}
 	ch := make(chan res, 1)
-	targetHash := hashBytes(imgTarget)
 	go func() {
-		n, err := s.DeleteMessagesByHash(uid, targetHash)
+		n, err := s.Cleanup(uid, 0)
 		ch <- res{n: n, err: err}
 	}()
 
 	select {
 	case r := <-ch:
 		if r.err != nil {
-			t.Fatalf("DeleteMessagesByHash err: %v", r.err)
+			t.Fatalf("Cleanup err: %v", r.err)
 		}
 		if r.n != 1 {
-			t.Fatalf("DeleteMessagesByHash deleted = %d, want 1", r.n)
+			t.Fatalf("Cleanup deleted = %d, want 1", r.n)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("DeleteMessagesByHash deadlocked under SetMaxOpenConns(1)")
+		t.Fatal("Cleanup deadlocked under SetMaxOpenConns(1)")
 	}
 
 	msgs, err := s.MessagesSince(uid, 0)
 	if err != nil {
 		t.Fatalf("MessagesSince: %v", err)
 	}
-	if len(msgs) != 1 || !strings.Contains(string(msgs[0].Payload), fmt.Sprintf(`%d`, mKeep)) {
-		t.Fatalf("expected only keep message to remain, got %+v", msgs)
-	}
-	if _, err := s.GetMedia(uid, mTarget); err == nil {
-		t.Fatal("expected target media to be deleted")
-	}
-	if _, err := s.GetMedia(uid, mKeep); err != nil {
-		t.Fatalf("expected keep media to remain, got %v", err)
+	if len(msgs) != 2 || !strings.Contains(string(msgs[0].Payload), fmt.Sprintf(`%d`, mKeep)) {
+		t.Fatalf("expected keep image + delete marker to remain, got %+v", msgs)
 	}
 }
