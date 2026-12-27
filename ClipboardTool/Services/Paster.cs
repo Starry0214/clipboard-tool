@@ -50,6 +50,27 @@ public static class Paster
         worker.Start();
     }
 
+    /// <summary>复制纯文本到剪贴板（文本预览窗“复制全部”用）：与粘贴同走 Win32 原生写入 + 占用重试，
+    /// 后台 STA 线程执行（UI 零阻塞）；失败时记录日志并回调通知调用方。</summary>
+    public static void CopyText(string text, Action<Exception>? onFailed = null)
+    {
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                Retry(() => SetClipboardText(text));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("复制文本到剪贴板失败", ex);
+                onFailed?.Invoke(ex);
+            }
+        });
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
     // ---- Win32 剪贴板写入（带重试） ----
 
     private static void WriteClipboardWin32(Entry entry) => Retry(() =>

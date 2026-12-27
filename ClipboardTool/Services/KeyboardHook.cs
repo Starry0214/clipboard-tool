@@ -30,6 +30,10 @@ public sealed class KeyboardHook : IDisposable
     private uint _vk;
     // 组合键按下后尚未松开（自动重复的按下只吞掉不触发，防止长按导致悬浮窗闪开/闪关）
     private bool _chordKeyDown;
+    // 上一次匹配的组合键 keydown 时刻（Environment.TickCount64）：用于超时解除“按住”锁存，
+    // keyup 丢失（被其他低级钩子/提权窗口吞掉）时不会永久卡住导致 Win+V 呼不出。
+    private long _lastChordDownTick;
+    private int _lastInstallError;
 
     public event Action? HotkeyPressed;
 
@@ -37,9 +41,51 @@ public sealed class KeyboardHook : IDisposable
 
     public void Start()
     {
-        using var curProcess = Process.GetCurrentProcess();
-        using var curModule = curProcess.MainModule!;
-        _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(curModule.ModuleName), 0);
+        Install(replaceExisting: false);
+        if (_hookId != IntPtr.Zero)
+            Log.Info("低级键盘钩子已安装");
+    }
+
+    /// <summary>重新安装低级钩子（Windows 可能在回调超时后静默摘钩，定时调用可自愈）。
+    /// 新钩子装好后再摘旧钩子，避免中间出现无钩子空窗。</summary>
+    public void Refresh()
+    {
+        if (_vk == 0)
+            return;
+        Install(replaceExisting: true);
+    }
+
+    private void Install(bool replaceExisting)
+    {
+        try
+        {
+            using var curProcess = Process.GetCurrentProcess();
+            using var curModule = curProcess.MainModule!;
+            var hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(curModule.ModuleName), 0);
+            if (hook == IntPtr.Zero)
+            {
+                var err = Marshal.GetLastWin32Error();
+                if (_lastInstallError != err)
+                {
+                    _lastInstallError = err;
+                    Log.Error($"低级键盘钩子安装失败 win32={err}");
+                }
+                return;
+            }
+            if (_lastInstallError != 0)
+            {
+                Log.Info("低级键盘钩子已重新安装成功");
+                _lastInstallError = 0;
+            }
+            var old = _hookId;
+            _hookId = hook;
+            if (old != IntPtr.Zero && replaceExisting)
+                UnhookWindowsHookEx(old);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("低级键盘钩子安装异常", ex);
+        }
     }
 
     /// <summary>设置要拦截的组合键（mods 含 MOD_WIN 时启用拦截）。</summary>
@@ -48,6 +94,7 @@ public sealed class KeyboardHook : IDisposable
         _mods = mods;
         _vk = vk;
         _chordKeyDown = false;
+        _lastChordDownTick = 0;
     }
 
     public void Stop()
@@ -81,15 +128,29 @@ public sealed class KeyboardHook : IDisposable
                 }
                 else if (ModsMatch())
                 {
-                    if (!_chordKeyDown)
+                    var now = Environment.TickCount64;
+                    // 自动重复判定改用“距上次 keydown 的间隔”，不再只靠 V 抬起解锁：
+                    // 按住时系统连发 keydown（几十毫秒一次）会刷新 _lastChordDownTick，不会重复触发；
+                    // keyup 丢失时超过 1.5s 未再收到 keydown 自动解除锁存，下一次真实按下照常触发。
+                    if (_chordKeyDown && now - _lastChordDownTick < 1500)
                     {
-                        _chordKeyDown = true;
-                        HotkeyPressed?.Invoke();
-                        // 注入一次 F13 幽灵键按下/松开：让系统认为这是组合键（Win+F13 无任何默认动作），
-                        // 避免 Win 松开时被判定为单独按下而弹出开始菜单；F24 曾有带入灰色系统手势的嫌疑故弃用
-                        keybd_event(VK_F13, 0, 0, UIntPtr.Zero);
-                        keybd_event(VK_F13, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                        _lastChordDownTick = now;
+                        return (IntPtr)1;
                     }
+                    _chordKeyDown = true;
+                    _lastChordDownTick = now;
+                    try
+                    {
+                        HotkeyPressed?.Invoke();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("热键回调异常", ex);
+                    }
+                    // 注入一次 F13 幽灵键按下/松开：让系统认为这是组合键（Win+F13 无任何默认动作），
+                    // 避免 Win 松开时被判定为单独按下而弹出开始菜单；F24 曾有带入灰色系统手势的嫌疑故弃用
+                    keybd_event(VK_F13, 0, 0, UIntPtr.Zero);
+                    keybd_event(VK_F13, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
                     // 长按自动重复的按下：只吞掉不触发（防止悬浮窗反复开/关）
                     return (IntPtr)1;
                 }

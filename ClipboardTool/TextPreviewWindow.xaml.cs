@@ -27,6 +27,13 @@ public partial class TextPreviewWindow : Window
 
     private void OnCopyAll(object sender, RoutedEventArgs e)
     {
-        System.Windows.Clipboard.SetText(ContentBox.Text, TextDataFormat.UnicodeText);
+        // 统一走 Win32 原生剪贴板（Paster.CopyText）：后台 STA + 占用重试。
+        // 不能走 System.Windows.Clipboard：剪贴板被占用时 OpenClipboard 失败会直接抛 COMException 到 UI 线程。
+        Paster.CopyText(ContentBox.Text, ex => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (IsVisible)
+                MessageBox.Show(this, "复制失败：剪贴板正被其他程序占用，请稍后重试。", "剪贴板助手",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+        })));
     }
 }

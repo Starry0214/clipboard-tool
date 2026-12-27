@@ -25,6 +25,7 @@ public partial class App : Application
     private MainWindow? _main;
     private HelpWindow? _help;
     private SyncService? _sync;
+    private System.Windows.Threading.DispatcherTimer? _hookWatchdog;
     private bool _clipHistorySaved;
     private object? _clipHistoryOriginal;
 
@@ -80,8 +81,10 @@ public partial class App : Application
         _monitor = new ClipboardMonitor(_store);
         _hotkeys = new HotkeyManager();
         _keyboardHook = new KeyboardHook();
+        // 低级钩子回调只负责轻量判断，重活（查库/弹窗/布局）异步投递到 UI 线程，
+        // 回调立即返回，避免拖超系统低级钩子超时被静默摘除。
+        _keyboardHook.HotkeyPressed += () => Dispatcher.BeginInvoke(new Action(OnHotkeyPressed));
         _keyboardHook.Start();
-        _keyboardHook.HotkeyPressed += OnHotkeyPressed;
         _tray = new TrayIcon();
 
         // 常驻隐藏窗口承载剪贴板监听与全局热键消息
@@ -90,6 +93,10 @@ public partial class App : Application
 
         _monitor.Start(_messageWindow);
         RegisterHotkey();
+        // 低级钩子自愈：每 30s 重新挂一次（先装新再摘旧，无空窗），防止 Windows 静默摘钩后 Win+V 永久失灵
+        _hookWatchdog = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _hookWatchdog.Tick += (_, _) => _keyboardHook.Refresh();
+        _hookWatchdog.Start();
         _settings.ApplyAutoStart();
 
         _sync = new SyncService(_store, _monitor, _settings, DataDir);
@@ -369,6 +376,7 @@ public partial class App : Application
 
     private void OnHotkeyPressed()
     {
+        Log.Info(_overlay.IsVisible ? "热键触发：收起悬浮窗" : "热键触发：呼出悬浮窗");
         if (_overlay.IsVisible)
         {
             _overlay.RequestHide();
@@ -441,6 +449,7 @@ public partial class App : Application
         _tray?.Dispose();
         _monitor?.Stop();
         _hotkeys?.Unregister();
+        _hookWatchdog?.Stop();
         _keyboardHook?.Dispose();
         DisableSystemClipboardHistory(false); // 退出时恢复系统剪贴板历史开关
         _sync?.Dispose();
